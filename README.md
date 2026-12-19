@@ -16,7 +16,8 @@
 | Catégorie | Répertoire | Contenu |
 |---|---|---|
 | 🗄️ Bases de données | [`database/`](database/) | Sauvegardes PostgreSQL dockerisées |
-| 📦 (à venir) | — | Sauvegardes de fichiers, healthchecks, maintenance |
+| Maintenance Proxmox | [Proxmox/](Proxmox/) | [maintenance.sh](Proxmox/maintenance.sh) : diagnostic Linux et mises à jour des invités |
+| 📦 (à venir) | — | Sauvegardes de fichiers, healthchecks |
 
 ### 🗄️ Bases de données
 
@@ -42,12 +43,14 @@ Codes de sortie : `0` succès · `1` docker/conteneur/pg_dump · `2` configurati
 ## Installation
 
 ```bash
-git clone https://github.com/<compte>/scripts.git
+git clone https://github.com/stunty-net/HUB_Scripts.git
+cd HUB_Scripts
 # Les scripts s'exécutent directement :
-./scripts/database/backup-postgres.sh   # avec les variables requises (cf. ci-dessus)
+./database/backup-postgres.sh   # avec les variables requises (cf. ci-dessus)
+./Proxmox/maintenance.sh check  # diagnostic en lecture seule
 ```
 
-Aucune dépendance hors `bash` ≥ 4, `docker`, `flock` (util-linux) et les outils coreutils.
+Pour PostgreSQL : `bash` ≥ 4, `docker`, `flock` (util-linux) et coreutils. Pour la maintenance : `df`, `awk` et, selon l'action, Bash, APT/dpkg, `flock`, les outils PVE (`pvesh`, `pct`, `qm`, Perl avec JSON::PP) et les prérequis du [guide Proxmox](Proxmox/README.md).
 
 ## Contribuer
 
