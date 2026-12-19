@@ -29,6 +29,7 @@ apt-get() {
     printf '%s\n' "$*" >> "$root/log"
     case " $* " in
         *' update '*) [[ ${blocked:-} != update ]] ;;
+        *' -s check '*) [[ ${blocked:-} != dependencies ]] ;;
         *' -s '*) printf '%s\n' "$plan" ;;
         *' upgrade '*) [[ ${blocked:-} != apply ]] ;;
         *) return 96 ;;
@@ -36,7 +37,10 @@ apt-get() {
 }
 plan=$changes
 [[ $(worker lxc plan) == 'planned 1 2 hello false' ]]
-[[ $(wc -l < "$root/log") == 1 ]]; grep -q ' -s ' "$root/log"
+[[ $(wc -l < "$root/log") == 2 ]]; grep -q ' -s check' "$root/log"
+blocked=dependencies; [[ $(worker lxc apply) == 'dependencies '* ]]
+if grep -Eq ' update$| -y ' "$root/log"; then exit 1; fi
+blocked=''
 : > "$root/log"
 for sim_role in ambiguous pve-host unknown vm; do [[ $(worker lxc apply) == 'unsupported '* ]]; done
 sim_role=lxc
@@ -45,6 +49,8 @@ for blocked in lock disk audit; do [[ $(worker lxc apply) == "$blocked "* ]]; do
 [[ ! -s $root/log ]]
 blocked=update; [[ $(worker lxc apply) == 'refresh_failed '* ]]
 blocked=''; plan="${changes/Inst hello/Inst openssh-server}"
+[[ $(worker lxc apply) == 'sensitive '* ]]
+plan="${changes/Inst hello/Inst locales}"
 [[ $(worker lxc apply) == 'sensitive '* ]]
 plan=$clean; [[ $(worker lxc apply) == 'current '* ]]
 plan="${changes/0 to remove/1 to remove}"; [[ $(worker lxc apply) == 'unsafe_plan '* ]]

@@ -18,10 +18,39 @@ result 0 --at 03:08 --day sun
 line=$(jq -er '.cron' "$root/result")
 [[ $line == '8 3 * * 0 root '* && $line == *' upgrade --plan --json'* && $line != *--yes* ]]
 result 0 --at 00:00 --apply --yes --with-update
-[[ $(jq -er '.cron' "$root/result") == '0 0 * * * root '*' upgrade --apply --yes --json'*' self-update --apply --yes --json'* ]]
-host_role=pve-host result 0 --at 23:59 --day sat --auto --include tag:blue --exclude 103,110-120 --apply --yes
 line=$(jq -er '.cron' "$root/result")
-[[ $line == '59 23 * * 6 root '*' guests --auto --include tag:blue --exclude 103,110-120 --apply --yes --json'* ]]
+[[ $line == '0 0 * * * root '*' upgrade --apply --yes --json'*' self-update --apply --yes --json'* ]]
+# Exécuter uniquement des doublures, jamais les commandes installées ou syslog.
+cat > "$root/job" <<'JOB'
+#!/bin/sh
+echo "$1" >> "$LOG"
+echo test
+if [ "$1" = self-update ]; then exit "$UPDATE"; fi
+exit "$JOB"
+JOB
+cat > "$root/logger" <<'LOGGER'
+#!/bin/sh
+cat >/dev/null
+exit "$LOGGER"
+LOGGER
+chmod +x "$root/job" "$root/logger"
+cron_test() {
+    local rc=0 cmd=${line#* root }
+    cmd=${cmd//"$TARGET"/job}; cmd=${cmd//\/usr\/bin\/logger/logger}
+    [[ $cmd != *"$TARGET"* && $cmd != */usr/bin/logger* && $cmd == *'job upgrade '* ]]
+    : > "$root/log"
+    env -i PATH="$root:/usr/bin:/bin" LOG="$root/log" JOB="$1" LOGGER="$2" UPDATE="$3" /bin/sh -c "$cmd" || rc=$?
+    [[ $rc == "$4" && $(<"$root/log") == "$5" ]] || { printf 'cron : code %s, actions : %s\n' "$rc" "$(<"$root/log")" >&2; exit 1; }
+}
+cron_test 3 0 0 3 upgrade
+cron_test 0 1 0 1 upgrade
+cron_test 0 0 1 1 $'upgrade\nself-update'
+cron_test 0 0 0 0 $'upgrade\nself-update'
+host_role=pve-host result 2 --at 23:59 --auto --apply --yes
+result 2 --at 23:59 --backup vault:12 --apply --yes
+host_role=pve-host result 0 --at 23:59 --day sat --auto --include tag:blue --exclude 103,110-120 --backup vault:12 --apply --yes
+line=$(jq -er '.cron' "$root/result")
+[[ $line == '59 23 * * 6 root '*' guests --auto --include tag:blue --exclude 103,110-120 --backup vault:12 --apply --yes --json'* ]]
 # Le format crontab utilisateur omet le champ « root ». -n ne l'installe pas.
 if command -v crontab >/dev/null; then
     printf '%s\n' "${line/ root / }" > "$root/check"
