@@ -82,6 +82,8 @@ apt-get() {
     return 88
 }
 apply_plan "$changes" --no-remove
+# Le noyau ou une nouvelle dépendance du nœud ne porte pas de [version installée].
+apply_plan "${changes/ \[1.0\] / }" dist-upgrade --no-remove
 if apply_plan "${changes/2.0/2.1}" --no-remove; then exit 1; fi
 if apply_plan "${changes/Inst hello/Inst other}" --no-remove; then exit 1; fi
 mode=apply
