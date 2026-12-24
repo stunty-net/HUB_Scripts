@@ -8,22 +8,27 @@
 # Menu : Bash, stty et terminal ANSI, sinon choix texte sur terminal.
 # Options : cron/logger avec --install ; gpgv et curl ou GNU wget pour GitHub.
 # Locales : Bash, locale ; correction : localedef, données du paquet locales.
+# Docker : Bash, curl, jq, socket local. Portainer : PORTAINER_BASE_URL (HTTPS)
+# et PORTAINER_API_KEY via environnement uniquement. Pas de purge globale.
 # Variables facultatives : NO_COLOR, TERM, LANG et LC_* (diagnostic seulement).
 # Sorties : 0 bilan/succès ; 1 erreur d'exécution ; 2 usage ; 3 opération refusée.
 # Menu interrompu : 129 HUP, 130 INT, 143 TERM.
 set -euo pipefail
-VERSION=0.4.0
+VERSION=0.6.0
 
 usage() {
     if [ "$json" = true ]; then
         printf '{"version":"%s","default":"check","commands":' "$VERSION"
         printf '%s' '{"check":[],"menu":[],"upgrade":["--plan","--apply","--yes"],'
+        printf '%s' '"agents":["--check","--online"],"engine":["--plan","--apply","--backup-confirmed","--yes"],'
+        printf '%s' '"cleanup":["--plan","--interactive"],"portainer":["--endpoint","--stack","--plan","--apply","--backup-confirmed","--yes"],'
+        printf '%s' '"docker":["--online","--remember","--plan","--stack","--apply","--allow-portainer","--backup-confirmed","--yes"],'
         printf '%s' '"post-install":["--plan","--apply","--yes","--homelab","--upgrade-host","--hide-nag","--disable-ha","--reboot-if-needed"],'
         printf '%s' '"locales":["--check","--fix","--yes"],"guests":["--auto","--include","--exclude","--plan","--apply","--yes","--locales","--backup"],'
         printf '%s' '"schedule":["--at","--day","--auto","--include","--exclude","--plan","--apply","--with-update","--install","--yes","--backup"],'
         printf '%s' '"self-update":["--plan","--apply","--yes"]},"global":["--help","--version","--color","--no-color","--json"],'
         printf '%s' '"selectors":"101,120-130,name:db,tag:web,type:ct,type:vm","auto_tag":"maint-auto","deny_tags":["critical","no-maint"],'
-        printf '%s' '"rules":["menu: Bash terminal only, PVE host or Debian/Ubuntu CT/VM, automatic with no arguments, never JSON","--apply and --fix require --yes in JSON",'
+        printf '%s' '"rules":["cleanup: read-only except --interactive, root TTY only, no JSON or --yes for deletion","portainer: HTTPS, --apply requires --endpoint NAME --stack NAME --backup-confirmed --yes","docker/engine: apply requires --yes --backup-confirmed; docker needs --stack NAME|all, Portainer needs NAME --allow-portainer; --remember saves local history only","menu: Bash terminal only, PVE host or Debian/Ubuntu CT/VM, automatic with no arguments, never JSON","--apply and --fix require --yes in JSON",'
         printf '%s' '"post-install: standalone empty PVE 9 only, preview by default, --apply requires --yes even on a TTY, --reboot-if-needed requires --upgrade-host, host flags forbidden in cron",'
         printf '%s' '"post-install --homelab: upgrade host, hide notice only without subscription, disable HA on boot, reboot if needed; --yes implies --apply; do not mix with individual options or --plan --yes",'
         printf '%s' '"guests --plan/--apply/--locales requires --include or --auto","--locales is read-only","guests --apply with --auto or --yes requires --backup STORE:HOURS (1-720) and matching uid/rtime","pending blocks guests --apply until manual verification","schedule --at HH:MM is a preview until --install --yes"],'
@@ -33,6 +38,17 @@ usage() {
     cat <<'HELP'
 Usage : ./maintenance.sh [commande] [options]
 
+  portainer              API HTTPS : environnements ; --endpoint NOM pour les stacks.
+                         --stack NOM pour cibler ; --apply --yes --backup-confirmed.
+  cleanup [--plan]       Espace récupérable estimé. --interactive : sélection et
+                         confirmation sur terminal root, jamais avec --yes ou --json.
+  agents [--online]      CLI, harness et bureaux Linux ; comparer aux versions publiques.
+  engine [--plan]        Docker et Compose via APT, index locaux. Bash et jq.
+  docker [--online]      Conteneurs, Portainer, images et volumes ; --online : Hub.
+  docker --remember      Root : mémoriser les rattachements 90 j. Aucune purge.
+  docker --stack NOM|all Sélection Compose locale ; --allow-portainer si NOM seul.
+  engine ou docker --stack : --apply --yes --backup-confirmed pour intervenir.
+                         Risque de coupure ; sauvegarde à vérifier soi-même.
   check                  Bilan local en lecture seule, sans menu ni privilèges.
   menu                   Automatique sans argument sur terminal Bash d’un hôte
                          PVE ou d’un CT/VM Debian ou Ubuntu. Sinon : diagnostic.
@@ -1812,6 +1828,903 @@ self_update() {
     update_release "$TARGET" "$KEYRING"
 }
 
+# Le PATH initial sert uniquement à repérer des fichiers, jamais à les lancer.
+agent_local() {
+    local file dir state
+    case $package in
+        desktop:*)
+            kind=desktop
+            state=$(dpkg-query -W -f='${db:Status-Status} ${Version}' "$agent_id" 2>/dev/null) || state=''
+            case $state in
+                'installed '*) detected=true; version=${state#installed }; return ;;
+            esac
+            for dir in /usr/share /usr/local/share "${XDG_DATA_HOME:-${HOME:-}/.local/share}"; do
+                if [ -f "$dir/applications/$agent_id.desktop" ]; then detected=true; return; fi
+            done
+            ;;
+    esac
+    file=$(PATH=$original_path type -P "$agent_id" 2>/dev/null) || return 0
+    detected=true
+    file=$(readlink -f -- "$file" 2>/dev/null) || return 0
+    case $agent_id:$file in
+        copilot:*/copilot-shim/copilot) detected=false ;;
+        hermes:"${HOME:-}/.local/bin/hermes")
+            dir=${HOME:-}/.hermes/hermes-agent
+            if [ -f "$dir/install-stamp.json" ] && [ ! -L "$dir/install-stamp.json" ]; then
+                version=$(timeout 2 head -c 65536 -- "$dir/install-stamp.json" 2>/dev/null |
+                    jq -ers 'select(length==1)|.[0].baseVersion|strings|select(length<32)' 2>/dev/null) || version=''
+                channel='Installation standard Hermes (version de base)'
+            fi ;;
+        claude:*/claude/versions/*) version=${file##*/} ;;
+        codex:*/standalone/releases/*/bin/codex)
+            dir=${file%/bin/codex}; dir=${dir##*/}
+            case $dir in
+                *-x86_64-unknown-linux-*|*-aarch64-unknown-linux-*)
+                    version=${dir%-*-unknown-linux-*}; channel='Installateur autonome Codex' ;;
+            esac
+            ;;
+        aider:*/bin/aider|hermes:*/bin/hermes)
+            if [ "$agent_id" = aider ]; then state=aider_chat; else state=hermes_agent; fi
+            for dir in "${file%/bin/*}"/lib/python3.*/site-packages/"$state"-*.dist-info; do
+                [ -d "$dir" ] || continue
+                if [ -n "$version" ]; then version=''; break; fi
+                dir=${dir##*/}; dir=${dir#*-}; version=${dir%.dist-info}
+            done
+            ;;
+        */node_modules/"$package"/*)
+            dir=${file%/node_modules/"$package"/*}/node_modules/$package
+            [ -f "$dir/package.json" ] && [ ! -L "$dir/package.json" ] || return 0
+            version=$(timeout 2 head -c 262144 -- "$dir/package.json" 2>/dev/null |
+                jq -ers --arg name "$package" 'select(length==1) | .[0] |
+                    select(.name==$name) | .version | strings | select(length < 32)' 2>/dev/null) || version=''
+            ;;
+    esac
+}
+
+# Métadonnées publiques uniquement : ni .curlrc, ni redirection, ni identifiant.
+agent_http() {
+    env -i PATH=/usr/bin:/bin curl -qfs --proto '=https' --connect-timeout 2 \
+        --max-time 4 --max-filesize 1048576 "$1" </dev/null | head -c 1048577
+}
+
+agent_latest() {
+    local url field
+    case $package in
+        desktop:code) url=https://update.code.visualstudio.com/api/releases/stable; field='.[0]' ;;
+        desktop:opencode) url=https://api.github.com/repos/anomalyco/opencode/releases/latest; field='.tag_name' ;;
+        github:*) url=https://api.github.com/repos/${package#*:}/releases/latest; field='.tag_name' ;;
+        pypi:*) url=https://pypi.org/pypi/${package#*:}/json; field='.info.version' ;;
+        *) url=https://registry.npmjs.org/${package/\//%2f}/latest; field='.version' ;;
+    esac
+    agent_http "$url" 2>/dev/null | jq -ers "select(length==1) | .[0] | $field | strings | select(length < 32) | ltrimstr(\"v\")" 2>/dev/null
+}
+
+agent_rows() {
+    local kind agent_id name package channel detected version latest
+    while IFS='|' read -r agent_id name package channel; do
+        kind=cli detected=false version='' latest=''
+        agent_local
+        if [ "$online" = true ] && [ "$detected" = true ] && [ "$package" != desktop:none ]; then
+            latest=$(agent_latest) || latest=''
+        fi
+        jq -nc --arg kind "$kind" --arg id "$agent_id" --arg name "$name" --arg channel "$channel" \
+            --arg package "$package" --argjson online "$online" --argjson detected "$detected" --arg version "$version" --arg latest "$latest" '
+            def valid: if test("^[0-9]{1,8}(\\.[0-9]{1,8}){2}\\z") then . else null end;
+            {kind:$kind,id:$id,name:$name,channel:$channel,detected:$detected,
+             version:(if $kind=="desktop" and ($version|test("^[0-9][0-9.+:~-]{0,48}\\z")) then $version else ($version|valid) end),latest:($latest|valid)} |
+            def parts: split(".") | map(tonumber);
+            (.version // "" | if $id=="code" then sub("-[0-9]+$"; "") else . end | valid) as $base |
+            .status = (if (.detected|not) then "not_detected"
+                elif ($online|not) then "offline"
+                elif $package=="desktop:none" then "manual"
+                elif .latest==null then "unavailable"
+                elif $base==null then "unknown"
+                elif (.latest|parts) > ($base|parts) then "newer_upstream"
+                elif (.latest|parts) < ($base|parts) then "newer_local"
+                else "same" end)' || return 1
+    done <<'AGENTS'
+claude|Claude Code|@anthropic-ai/claude-code|Installateur natif ou gestionnaire initial
+codex|Codex|@openai/codex|npm ou gestionnaire initial
+gemini|Gemini CLI|@google/gemini-cli|npm ou gestionnaire initial
+opencode|OpenCode|opencode-ai|Installateur OpenCode ou gestionnaire initial
+copilot|GitHub Copilot CLI|@github/copilot|npm ou gestionnaire initial
+hermes|Hermes Agent|github:NousResearch/hermes-agent|Mise à jour intégrée à Hermes
+openclaw|OpenClaw|openclaw|Mise à jour intégrée à OpenClaw
+pi|Pi|@earendil-works/pi-coding-agent|npm ou gestionnaire initial
+aider|Aider|pypi:aider-chat|Environnement Python initial (pipx, uv ou pip)
+com.nousresearch.hermes|Hermes Desktop|desktop:none|Contrôle depuis le bureau Hermes
+claude-desktop|Claude Desktop|desktop:none|Vérifier la distribution Linux installée
+codex-desktop|Codex Desktop|desktop:none|Vérifier la distribution Linux installée
+code|Visual Studio Code|desktop:code|Paquet Microsoft ou boutique d’origine
+cursor|Cursor|desktop:none|Canal officiel Cursor ou boutique d’origine
+windsurf|Windsurf|desktop:none|Canal officiel Windsurf ou boutique d’origine
+opencode-desktop|OpenCode Desktop|desktop:opencode|Distribution officielle OpenCode Desktop
+AGENTS
+}
+
+agents_report() {
+    agent_rows | jq -rs --arg role "$role" --arg os "$os" --argjson online "$online" --argjson json "$json" '
+        if $json then {read_only:true,role:$role,os:$os,online:$online,agents:.}
+        else
+            {not_detected:"non repéré",offline:"amont non interrogé",manual:"contrôle manuel",
+             unavailable:"amont indisponible",unknown:"comparaison impossible",
+             newer_upstream:"version plus récente en amont",newer_local:"version locale plus récente",
+             same:"versions identiques"} as $labels |
+            "Agents en lecture seule — indices locaux, sans exécuter les applications",
+            (.[] | "\(.name) : \($labels[.status])" +
+                (if .detected then " · local : \(.version // "?") · amont : \(.latest // "?") · Canal : \(.channel)" else "" end))
+        end'
+}
+
+# Moteur : uniquement les paquets déjà installés. Aucun changement de filière.
+engine_inventory() {
+    dpkg-query -W -f='${Package} ${db:Status-Abbrev} ${Version} ${Architecture}\n' 2>/dev/null |
+        awk '$1 ~ /^(docker-ce|docker-ce-cli|docker-ce-rootless-extras|docker[.]io|docker-cli|containerd|containerd[.]io|docker-buildx|docker-buildx-plugin|docker-compose|docker-compose-v2|docker-compose-plugin)$/ && $2 ~ /i$/ {
+            if ($2 != "ii" || NF != 4 || seen[$1]++) exit 1
+            print $1, $3, $4
+        }'
+}
+
+engine_check() {
+    local audit
+    audit=$(dpkg --audit 2>&1) && [ -z "$audit" ] &&
+        apt-get "$@" -s check </dev/null >/dev/null 2>&1
+}
+
+# Le filtre générique refuse notamment retraits, installations et bilan incomplet.
+# Ici, exiger en plus une paire Inst/Conf par version demandée, sans tiers.
+engine_plan() {
+    printf '%s\n' "$1" | parse_plan >/dev/null || return 1
+    printf '%s\n' "$1" | awk -v expected="$2" '
+        BEGIN {
+            n=split(expected, lines, "\n")
+            for (i=1;i<n;i++) {
+                split(lines[i], a, " "); p=a[1]; old[p]=a[2]; ver[p]=a[3]; arch[p]=a[4]
+            }
+        }
+        /^[[:space:]]*(Remv|Purg|E:|W:)/ {exit 1}
+        /^[[:space:]]*(Inst|Conf)[[:space:]]/ {
+            p=$2; sub(/:.*/,"",p)
+            if (!(p in ver) || ($2!=p && $2!=p ":" arch[p])) exit 1
+            if ($1=="Inst") {
+                if (++inst[p]!=1 || $3!="[" old[p] "]" || $4!="(" ver[p]) exit 1
+            } else if (!inst[p] || ++conf[p]!=1 || $3!="(" ver[p]) exit 1
+            if (!index($0,"[" arch[p] "])")) exit 1
+        }
+        END {for (p in ver) if (!inst[p] || !conf[p]) exit 1}'
+}
+
+engine_install() {
+    local ENGINE_ALLOWED=$targets
+    export ENGINE_ALLOWED DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l
+    # shellcheck disable=SC2016 # APT exécute ce contrôle avant chaque lot dpkg.
+    apt-get -y install "$@" -o Dpkg::Options::=--force-confold \
+        -o 'DPkg::Pre-Install-Pkgs::=set -eu
+        while IFS= read -r deb; do
+            name=$(dpkg-deb -f "$deb" Package)
+            ver=$(dpkg-deb -f "$deb" Version)
+            arch=$(dpkg-deb -f "$deb" Architecture)
+            printf "%s\n" "$ENGINE_ALLOWED" | cut -d " " -f 1,3,4 | grep -Fxq -- "$name $ver $arch" || exit 1
+        done' </dev/null >/dev/null 2>&1
+}
+
+engine_run() {
+    local inventory name installed arch candidate simulation before after expected='' failed=false
+    status=unsupported detail='Réservé aux CT et VM Debian ou Ubuntu.'
+    case $role:$os in vm:debian|vm:ubuntu|lxc:debian|lxc:ubuntu) ;; *) return 3 ;; esac
+    status=usage detail='Utiliser --plan ou --apply --yes.'
+    case $mode:$yes in plan:false) ;; apply:true)
+        status=privileges detail='Droits root nécessaires.'; is_root || return 3
+        status=lock detail='Verrou de maintenance indisponible.'; lock_run guest || return 1
+        status=disk detail='Espace ou inodes insuffisants.'; disk_ok || return 1 ;;
+        *) return 2 ;;
+    esac
+    set -- -o APT::Color=0 -o APT::Get::AutomaticRemove=false --no-remove \
+        -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache=
+    status=audit detail='Contrôler dpkg et les dépendances APT.'
+    engine_check "$@" || return 1
+    if [ "$mode" = apply ]; then
+        status=refresh_failed detail='Actualisation des index impossible.'
+        apt-get -o APT::Update::Error-Mode=any -o Acquire::Retries=1 -o Acquire::http::Timeout=30 \
+            update </dev/null >/dev/null 2>&1 || return 1
+        status=disk detail='Espace ou inodes insuffisants.'; disk_ok || return 1
+    fi
+    status=inventory detail='Inventaire ou version candidate non fiable.'
+    inventory=$(engine_inventory) || return 1
+    set -- "$@" --only-upgrade --no-install-recommends
+    while read -r name installed arch; do
+        [ -n "$name" ] || continue
+        candidate=$(apt-cache -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache= policy "$name" 2>/dev/null |
+            awk '$1=="Candidate:" {if (NF!=2) exit 1; n++; v=$2} END {if(n!=1 || v !~ /^[0-9][a-zA-Z0-9.+:~-]*$/) exit 1; print v}') || return 1
+        rows="$rows$name $installed $candidate
+"
+        expected="$expected$name $candidate $arch
+"
+        [ "$candidate" != "$installed" ] || continue
+        dpkg --compare-versions "$installed" lt "$candidate" || return 1
+        set -- "$@" "$name=$candidate"
+        targets="$targets$name $installed $candidate $arch
+"
+    done <<EOF
+$inventory
+EOF
+    if [ -z "$rows" ]; then status=absent detail='Aucun paquet ciblé installé.'; return 0; fi
+    if [ -z "$targets" ]; then status=current detail='Paquets à jour selon les index locaux.'; return 0; fi
+    status=unsafe_plan detail='Simulation APT refusée : vérifier les versions et dépendances.'
+    simulation=$(apt-get -s install "$@" </dev/null 2>&1) || return 1
+    engine_plan "$simulation" "$targets" || return 1
+    if [ "$mode" = plan ]; then
+        status=planned detail='Simulation sur cache. Une application peut interrompre les conteneurs.'
+        return 0
+    fi
+    status=daemon detail='État du service Docker indéterminé ou dégradé.'
+    before=$(service_state docker) || return 1
+    case $before in active|inactive|absent) ;; *) return 1 ;; esac
+    engine_install "$@" || failed=true
+    # La substitution de commande retire le dernier saut de ligne.
+    if after=$(engine_inventory) && [ "$after" = "${expected%?}" ]; then
+        rows=$(printf '%s\n' "$after" | awk '{print $1,$2,$2}') || failed=true
+    else
+        rows=''; failed=true
+    fi
+    if [ "$before" = active ]; then
+        detail='Après APT, contrôler le service Docker et son socket local.'
+        [ "$(service_state docker)" = active ] &&
+            (unset DOCKER_CONTEXT DOCKER_HOST DOCKER_TLS_VERIFY DOCKER_CERT_PATH
+             timeout 20 docker --host unix:///var/run/docker.sock info </dev/null >/dev/null 2>&1) || return 1
+    fi
+    status=apply_failed detail='Application non confirmée : contrôler dpkg et les versions avant de reprendre.'
+    [ "$failed" = false ] && engine_check -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache= || return 1
+    status=applied detail='Mise à jour vérifiée.'
+}
+
+engine_report() (
+    # main impose LC_ALL=C avant toute analyse APT.
+    umask 077
+    local detail='' rows='' targets='' status=failed rc=0
+    engine_run || rc=$?
+    if [ "$json" = true ]; then
+        jq -Rn --arg mode "$mode" --arg status "$status" --arg rows "$rows" --arg detail "$detail" '
+            {action:"engine",mode:$mode,read_only:($mode=="plan"),status:$status,detail:$detail,
+             packages:($rows|split("\n")|map(select(length>0)|split(" ")|{name:.[0],installed:.[1],candidate:.[2]}))}' || return 1
+    else
+        printf 'Docker — %s\n' "$detail"
+        printf '%s\n' "$rows" | awk 'NF {printf "  %s : installée %s, candidate %s\n", $1,$2,$3}'
+    fi
+    return "$rc"
+)
+
+# --- Docker local : aucune découverte de fichiers à partir de labels Docker.
+# Sélectionner les seuls champs utiles dans le flux (ni Env, ni options de volume).
+dock_api() {
+    curl -qfsS --noproxy '*' --unix-socket /var/run/docker.sock --max-time 25 \
+        --max-filesize 67108864 "http://localhost/$1" 2>/dev/null
+}
+
+dock_inventory() {
+    local api rows imgs vols moved cid iid ref
+    api=$(dock_api version | jq -er '.ApiVersion|select(test("^1\\.[0-9]{2,3}$"))') || return 1
+    rows=$(dock_api "v$api/containers/json?all=1" | jq -ce --arg mode "$mode" '
+        def safe: type=="string" and test("^[A-Za-z0-9][A-Za-z0-9_./:@+-]*\\z");
+        if type!="array" then error("containers") else map(
+          if (.Id|test("^[a-f0-9]{64}$")) and (.ImageID|test("^sha256:[a-f0-9]{64}$")) and
+             (.Names[0]|ltrimstr("/")|safe) and (.Image|safe) and (.State|safe) and
+             (.Mounts|type=="array" and all(.[]; (.Type|safe) and (.Destination|type=="string") and
+               (if .Type=="volume" then (.Name|safe) else true end))) then
+            {id:.Id,name:(.Names[0]|ltrimstr("/")),image:.Image,image_id:.ImageID,state:.State,
+             project:(.Labels["com.docker.compose.project"] // ""),service:(.Labels["com.docker.compose.service"] // ""),
+             hash:(.Labels["com.docker.compose.config-hash"] // ""),
+             managed:((.Labels // {})|keys|any(test("^(io.portainer|com.docker.swarm|com.docker.stack)\\."))),
+             keep:(.Labels["maintenance.keep"]=="true"),
+             volumes:[.Mounts[]|select(.Type=="volume")|.Name],
+             data:any(.Mounts[];.Destination=="/data" and (.Type=="volume" or .Type=="bind")),
+             update:"unchecked"} + (if $mode=="apply" then
+               {mounts:[.Mounts[]|{type:.Type,target:.Destination,
+                 source:(if .Type=="volume" then .Name else .Source end),
+                 read_only:(if (.RW|type)=="boolean" then (.RW|not) else null end)}]|sort_by(.target)}
+             else {} end)
+          else error("container") end) end') || return 1
+    # Après pull, la liste peut remplacer le tag par l’ID de l’ancienne image.
+    # Filtrer la réponse directement dans le tube : ne conserver que la référence.
+    moved=$(printf '%s\n' "$rows" | jq -r '.[]|select(.image|test("^(sha256:)?[a-f0-9]{64}\\z"))|
+        if .image==.image_id or .image==.image_id[7:] then [.id,.image_id]|@tsv else error("image") end') || return 1
+    while read -r cid iid; do
+        [ -n "$cid" ] || continue
+        ref=$(dock_api "v$api/containers/$cid/json" | jq -er --arg cid "$cid" --arg iid "$iid" '
+          select(.Id==$cid and .Image==$iid)|.Config.Image|
+          select(type=="string" and test("^[A-Za-z0-9][A-Za-z0-9_./:@+-]*\\z"))') || return 1
+        rows=$(printf '%s\n' "$rows" | jq -ce --arg cid "$cid" --arg ref "$ref" '
+          select(($ref|contains("\n"))|not)|(.[]|select(.id==$cid)).image=$ref') || return 1
+    done <<EOF
+$moved
+EOF
+    imgs=$(dock_api "v$api/images/json?all=1" | jq -ce '
+        if type!="array" then error("images") else map(
+          if (.Id|test("^sha256:[a-f0-9]{64}$")) then
+            {id:.Id,tags:(.RepoTags // []),digests:(.RepoDigests // []),keep:(.Labels["maintenance.keep"]=="true")}
+          else error("image") end) end') || return 1
+    vols=$(dock_api "v$api/volumes" | jq -ce '
+        if has("Volumes") and ((.Warnings // [])|length==0) and ((.Volumes // [])|type=="array") then
+          (.Volumes // [])|map(if (.Name|test("^[a-zA-Z0-9][a-zA-Z0-9_.-]*\\z")) then
+            {name:.Name,keep:(.Labels["maintenance.keep"]=="true" or .Labels["com.docker.compose.project"]!=null)}
+          else error("volume") end) else error("incomplete") end') || return 1
+    # Inclure les conteneurs arrêtés. Une étiquette conservée peut servir au retour arrière.
+    printf '%s\n' "$rows" "$imgs" "$vols" | jq -ces '
+        .[0] as $c | .[1] as $i | .[2] as $v | ($c|map(.image_id)) as $ids | [$c[].volumes[]] as $used |
+        {read_only:true,containers:($c|map(. as $row |
+            .portainer=(.image|test("(^|/)portainer/portainer(-ce|-ee)?(:|@|$)")) |
+            .digests=[$i[]|select(.id==$row.image_id)|.digests[]|split("@")[-1]])),
+         unused_images:[$i[]|select(.id as $id|$ids|index($id)==null)|.keep=(.keep or (.tags|length>0))|del(.digests)],
+         unused_volumes:[$v[]|select(.name as $n|$used|index($n)==null)]}'
+}
+
+dock_render() {
+    if [ "$json" = true ]; then cat; return; fi
+    jq -r '
+        "Docker local · \(.containers|length) conteneur(s), arrêtés inclus",
+        (.containers[]|"  \(.name) · \(.state) · \(.image) · \(if .project=="" then "isolé" else .project end) · \(.update)"),
+        (.projects[]|"  Projet \(.name) · \(.status)"),
+        (if .history_saved then "Rattachements mémorisés pour 90 jours." else empty end),
+        "Sans conteneur référent · aucune suppression",
+        (.unused_images[]|"  Image  \(.id[7:19]) \(.tags|join(", ")) · \(if .keep then "protégée" else "à examiner" end)"),
+        (.unused_volumes[]|"  Volume \(.name) · \(if .keep then "protégé" else "à examiner" end)" )' | tr -d '\000-\011\013-\037\177'
+}
+
+# Le diagnostic en ligne ne contacte que Docker Hub, jamais un registre
+# déduit d'un nom arbitraire. Un digest différent ne prouve pas une montée de version.
+dock_digest() {
+    timeout -k 2 15 docker --host unix:///var/run/docker.sock buildx imagetools inspect \
+        --format '{{.Manifest.Digest}}' "$1" 2>/dev/null
+}
+
+dock_online() {
+    local refs ref digest state count=0
+    refs=$(printf '%s\n' "$report" | jq -r '[.containers[].image]|unique[]') || return 1
+    while IFS= read -r ref; do
+        [ -n "$ref" ] || continue
+        state=unknown; digest=''
+        case $ref in
+            *@sha256:*|sha256:*) state=pinned ;;
+            *)
+                if [ "$count" -lt 40 ] && printf '%s\n' "$ref" | grep -Eq '^(docker\.io/)?([a-z0-9][a-z0-9_-]*/)?[a-z0-9][a-z0-9_.-]*(:[a-zA-Z0-9_.-]+)?$' &&
+                    [ "${ref%%/*}" != localhost ]; then
+                    count=$((count+1))
+                    digest=$(dock_digest "docker.io/${ref#docker.io/}") || digest=''
+                    if ! printf '%s\n' "$digest" | grep -Eq '^sha256:[0-9a-f]{64}$'; then digest=''; fi
+                fi ;;
+        esac
+        report=$(printf '%s\n' "$report" | jq -c --arg ref "$ref" --arg d "$digest" --arg state "$state" '
+          (.containers[]|select(.image==$ref)) |= (.update=(if $d=="" or (.digests|length)==0 then $state
+            elif (.digests|index($d))!=null then "same" else "different" end))') || return 1
+    done <<EOF
+$refs
+EOF
+}
+
+# Liste blanche administrateur. Les chemins fournis par les labels ne sont jamais exécutés.
+dock_file() { printf '/etc/proxmox-maintenance/stacks/%s/compose.yaml\n' "$1"; }
+
+dock_compose() {
+    env -i PATH="$PATH" HOME=/root LC_ALL=C COMPOSE_DISABLE_ENV_FILE=1 \
+        timeout -k 10 900 docker --host unix:///var/run/docker.sock compose --env-file /dev/null \
+        -p "$project" -f "$file" "$@" </dev/null 2>/dev/null
+}
+
+dock_local_id() {
+    timeout -k 2 20 docker --host unix:///var/run/docker.sock image inspect --format '{{.Id}}' "$1" 2>/dev/null
+}
+
+dock_check_project() {
+    local config hashes
+    file=$(dock_file "$project") || return 1
+    [ -f "$file" ] && trusted_path "$file" || return 1
+    config=$(dock_compose config --format json | jq -ce '
+        .volumes as $names | .services|to_entries|map(
+          if .value.build==null and .value.profiles==null and .value.scale==null and
+             (.value.deploy.replicas // 1)==1 and .value.provider==null and .value.volumes_from==null and
+             (.value.volumes==null or (.value.volumes|type=="array")) then
+            {service:.key,image:.value.image,mounts:[.value.volumes[]? |
+              {type,target,read_only:(if has("read_only") then .read_only else false end),
+               source:(if .type=="bind" then .source
+                 elif .type=="volume" and .volume.subpath==null and (.source|type=="string" and length>0)
+                 then $names[.source].name else error("mount") end)}]|sort_by(.target)}
+          else error("service") end)') || return 1
+    hashes=$(dock_compose config --hash '*' | jq -Rsc 'split("\n")|map(select(length>0)|split(" ")|{service:.[0],hash:.[1]})') || return 1
+    printf '%s\n' "$rows" "$config" "$hashes" | jq -es --arg allow "$allow_portainer" '
+      .[0] as $r | .[1] as $cfg | .[2] as $h |
+      ($r|length)>0 and ($r|length)==($cfg|length) and ($r|length)==($h|length) and
+      ($r|map(.service)|unique|length)==($r|length) and
+      all($r[]; . as $row | .state=="running" and (.managed or .keep|not) and
+        (.portainer==false or ($allow=="true" and .data==true)) and
+        (.hash|test("^[a-f0-9]{64}\\z")) and
+        (.mounts|length==(map(.target)|unique|length) and all(.[];
+          (.target|type=="string" and startswith("/")) and (.read_only|type=="boolean") and
+          (.source|type=="string") and (if .type=="bind" then (.source|startswith("/"))
+            else .type=="volume" and (.source|test("^[a-zA-Z0-9][a-zA-Z0-9_.-]*\\z")) end))) and
+        any($cfg[];.service==$row.service and .image==$row.image and .mounts==$row.mounts) and
+        any($h[];.service==$row.service and .hash==$row.hash))' >/dev/null
+}
+
+dock_rows() {
+    printf '%s\n' "$1" | jq -ce --arg name "$project" '[.containers[]|select(.project==$name)|del(.digests,.update)]|sort_by(.name)'
+}
+
+dock_projects() {
+    local names project disposition path
+    names=$(printf '%s\n' "$report" | jq -r '
+        [.containers[]|select(.project|test("^[a-z0-9][a-z0-9_-]{0,62}\\z"))]|group_by(.project)[]|
+        [.[0].project, (if any(.[];.managed or .keep or .state!="running") then "protected"
+          elif any(.[];.portainer) then "portainer" else "registered" end)]|@tsv') || return 1
+    while read -r project disposition; do
+        [ -n "$project" ] || continue
+        if [ "$disposition" = registered ]; then
+            path=$(dock_file "$project") || return 1
+            if [ "$project" = all ] || [ ! -f "$path" ] || ! trusted_path "$path"; then disposition=manual; fi
+        fi
+        printf '%s %s\n' "$project" "$disposition"
+    done <<EOF
+$names
+EOF
+}
+
+dock_apply() (
+    local project projects file rows before after ids ref id completed_projects='' status=3 fresh
+    if ! is_root || ! lock_run guest || ! disk_ok; then
+        fail 3 preflight 'Root, verrou et espace libre requis.'; return 3
+    fi
+    projects=$stack
+    if [ "$stack" = all ]; then
+        projects=$(dock_projects | awk '$2=="registered" {print $1}') || return 1
+    fi
+    # Deux passes : refuser le lot entier avant le premier pull en cas de projet non conforme.
+    local selected='' pass
+    for pass in check apply; do
+        for project in $projects; do
+            rows=$(dock_rows "$report") || break 2
+            if ! dock_check_project 2>/dev/null; then break 2; fi
+            if [ "$pass" = check ]; then selected="$selected $project"; continue; fi
+            case " $selected " in *" $project "*) ;; *) break 2 ;; esac
+            status=1
+            before=$rows
+            fresh=$(dock_inventory 2>/dev/null) || break 2
+            [ "$(dock_rows "$fresh")" = "$before" ] || break 2
+            dock_compose pull --policy always >/dev/null || break 2
+            ids=''
+            while IFS= read -r ref; do
+                id=$(dock_local_id "$ref") || break 3
+                printf '%s\n' "$id" | grep -Eq '^sha256:[0-9a-f]{64}$' || break 3
+                ids="$ids $id"
+            done <<EOF
+$(printf '%s\n' "$rows" | jq -r '.[].image')
+EOF
+            fresh=$(dock_inventory 2>/dev/null) || break 2
+            [ "$(dock_rows "$fresh")" = "$before" ] || break 2
+            dock_check_project 2>/dev/null || break 2
+            dock_compose up -d --wait --wait-timeout 120 --no-build --pull never >/dev/null || break 2
+            fresh=$(dock_inventory 2>/dev/null) || break 2
+            rows=$(dock_rows "$fresh") || break 2
+            dock_check_project 2>/dev/null || break 2
+            after=$(printf '%s\n' "$rows" | jq -r 'map(.image_id)|join(" ")') || break 2
+            [ "$after" = "${ids# }" ] || break 2
+            printf '%s\n' "$before" "$rows" | jq -es 'map(map(del(.id,.image_id)))|.[0]==.[1]' >/dev/null || break 2
+            completed_projects="$completed_projects $project"
+        done
+    done
+    if [ -z "$completed_projects" ] || [ "$completed_projects" != "$selected" ]; then
+        if [ "$json" = true ]; then
+            jq -cn --arg completed "$completed_projects" --argjson code "$status" '{error:"compose_stopped",code:$code,verified:($completed|split(" ")- [""])}'
+        else printf 'Arrêt Compose. Vérifiés :%s. Contrôler les services avant reprise.\n' "${completed_projects:- aucun}" >&2; fi
+        return "$status"
+    fi
+    if [ "$json" = true ]; then jq -cn --arg completed "$completed_projects" '{read_only:false,verified:($completed|split(" ")- [""])}'
+    else printf 'Projets Compose vérifiés :%s\n' "$completed_projects"; fi
+)
+
+# La création n'est pas la dernière utilisation. Conserver 90 jours les
+# rattachements effectivement observés, jamais une estimation fondée sur l'âge.
+dock_history_dir() { echo /var/lib/proxmox-maintenance-docker; }
+
+dock_history() (
+    local dir path tmp='' history='{}' now
+    umask 077
+    dir=$(dock_history_dir) || return 1
+    # Sans droit de traversée, -e sur usage.json simule un historique absent.
+    if [ -e "$dir" ] || [ -L "$dir" ]; then
+        [ -d "$dir" ] && [ -x "$dir" ] || return 1
+    fi
+    path=$dir/usage.json
+    if [ "$remember" = true ]; then
+        is_root || return 1
+        mkdir -m 700 -- "$dir" 2>/dev/null || [ -d "$dir" ] || return 1
+        trusted_path "$dir" || return 1
+        exec 8<"$dir" || return 1
+        flock -n 8 || return 1
+    fi
+    now=$(date +%s) || return 1
+    if [ -e "$path" ] || [ -L "$path" ]; then
+        trusted_path "$path" || return 1
+        [ -f "$path" ] || return 1
+        history=$(jq -ces --argjson now "$now" '
+          select(length==1)|.[0]|select(type=="object" and all(.[];type=="number" and .<=$now))|
+          with_entries(select(.value>=($now-90*86400)))' "$path") || return 1
+    fi
+    if [ "$remember" = true ]; then
+        tmp=$(mktemp "$dir/.usage.XXXXXXXX") || return 1
+        trap 'rm -f -- "$tmp"' EXIT
+        printf '%s\n' "$history" "$report" | jq -cs --argjson now "$now" '
+          .[0] + (.[1].containers|map((.image_id,.volumes[])|{key:.,value:$now})|from_entries)' > "$tmp" || return 1
+        mv -T -- "$tmp" "$path" || return 1
+        trap - EXIT
+    fi
+    printf '%s\n' "$history" "$report" | jq -ces --argjson saved "$remember" '
+        .[0] as $seen|.[1]|.history_saved=$saved|.read_only=($saved|not)|
+        (.unused_images[],.unused_volumes[]) |= (.recent=($seen[.id // .name]!=null)|.keep=(.keep or .recent))'
+)
+
+docker_report() {
+    local report
+    if ! report=$(dock_inventory 2>/dev/null); then
+        fail 1 docker_unavailable 'Inventaire incomplet : vérifier le socket Docker local et les droits. Aucun nettoyage.'; return 1
+    fi
+    if [ "$mode" = apply ]; then dock_apply; return; fi
+    report=$(dock_history 2>/dev/null) || { fail 3 history 'Historique indisponible ou invalide. Enregistrement réservé à root.'; return 3; }
+    if [ -n "$stack" ]; then
+        report=$(printf '%s\n' "$report" | jq -ce --arg p "$stack" '.containers |= map(select(if $p=="all" then .project!="" else .project==$p end)) | select(.containers|length>0)') || {
+            fail 3 project 'Aucun projet correspondant.'; return 3
+        }
+    fi
+    if [ "$online" = true ]; then dock_online || { fail 1 online 'Comparaison impossible.'; return 1; }; fi
+    local projects
+    projects=$(dock_projects | jq -Rsc 'split("\n")|map(select(length>0)|split(" ")|{name:.[0],status:.[1]})') || {
+        fail 1 projects 'Sélection des projets impossible.'; return 1
+    }
+    printf '%s\n' "$report" "$projects" | jq -cs '.[0]+{projects:.[1]}' | dock_render
+}
+
+# Le moteur calcule les couches partagées. Jamais de taille inventée en cas
+# de donnée absente. La commande ne sélectionne que les ressources locales.
+cleanup_snapshot() {
+    local api report usage remember=false mode=plan
+    api=$(dock_api version | jq -er '.ApiVersion|select(test("^1\\.[0-9]{2,3}\\z"))') || return 1
+    report=$(dock_inventory) || return 1
+    report=$(dock_history) || return 1
+    # API 1.52+ : Items uniquement en mode verbose. Ne pas conserver les options
+    # de pilote, les chemins de montage, les labels privés ou les données réseau.
+    usage=$(dock_api "v$api/system/df?type=image&type=volume&verbose=true" | jq -ce '
+        def items($new;$old):
+          if has($new) then (.[$new] | if .TotalCount==0 then [] else .Items end)
+          elif has($old) then (.[$old] // []) else error("missing") end |
+          if type=="array" then . else error("incomplete") end;
+        def bytes: type=="number" and .>=0 and .==floor;
+        {images:[items("ImageUsage";"Images")[] | select(.Containers==0 and (.Size|bytes) and
+             (.SharedSize|bytes) and .SharedSize<=.Size and ((.RepoTags // [])|length==0) and
+             .Labels["maintenance.keep"]!="true")|{key:.Id,kind:"image",bytes:(.Size-.SharedSize)}],
+         volumes:[items("VolumeUsage";"Volumes")[] | select(.Driver=="local" and .Scope=="local" and
+             (.Options // {}|length==0) and .UsageData.RefCount==0 and (.UsageData.Size|bytes) and
+             .Labels["maintenance.cleanup"]=="true" and .Labels["maintenance.keep"]!="true" and
+             .Labels["com.docker.compose.project"]==null and (.CreatedAt|type=="string" and length>0)) |
+             {key:.Name,kind:"volume",created:.CreatedAt,bytes:.UsageData.Size}]}
+        ') || return 1
+    printf '%s\n' "$report" "$usage" | jq -ces '
+        .[0] as $r | .[1] as $u |
+        def eligible($pool;$key): select(.keep==false)|. as $obj |
+          [$pool[]|select(.key==$obj[$key])]|select(length==1)|.[0];
+        ([$r.unused_images[]|eligible($u.images;"id")] + [$r.unused_volumes[]|eligible($u.volumes;"name")]) as $list |
+        {read_only:true,candidates:$list,estimated_bytes:([$list[].bytes]|add // 0),
+         protected:(($r.unused_images|length)+($r.unused_volumes|length)-($list|length))}'
+}
+
+cleanup_show() {
+    jq -r '
+        def size: if .<1048576 then "\(.) o" else "\(. / 1048576 * 100 | round / 100) Mio (\(.) o)" end;
+        (.candidates|to_entries[]|"  \(.key+1) · \(.value.kind) · \(.value.key) · \(.value.bytes|size)"),
+        "Estimation : \(.estimated_bytes|size) · \(.protected) ressource(s) non sélectionnable(s)."'
+}
+
+# Une seule cible par requête, sans force ni suppression des images parentes.
+# Ne pas réessayer après une réponse indéterminée. L'absence doit être relue.
+cleanup_remove() {
+    local type=$1 key=$2 api route expected code
+    api=$(dock_api version | jq -er '.ApiVersion|select(test("^1\\.[0-9]{2,3}\\z"))') || return 1
+    case $type in
+        image) route="images/$key?force=false&noprune=true"; expected=200 ;;
+        volume) route="volumes/$key?force=false"; expected=204 ;;
+        *) return 1 ;;
+    esac
+    code=$(curl -qs --unix-socket /var/run/docker.sock --noproxy '*' --max-time 45 -X DELETE \
+        -o /dev/null -w '%{http_code}' "http://localhost/v$api/$route") || return 1
+    [ "$code" = "$expected" ] || return 1
+    case $type in
+        image) dock_api "v$api/images/json?all=1" | jq -e --arg key "$key" '
+            type=="array" and all(.[];(.Id|type=="string") and .Id!=$key)' >/dev/null ;;
+        volume) dock_api "v$api/volumes" | jq -e --arg key "$key" '
+            has("Volumes") and ((.Warnings // [])|length==0) and
+            ((.Volumes // [])|type=="array" and all(.[];(.Name|type=="string") and .Name!=$key))' >/dev/null ;;
+    esac
+}
+
+cleanup_select() {
+    local answer chosen count phrase item fresh kind key list has_volume
+    printf 'Numéros séparés par des virgules (Entrée : annuler) : '
+    IFS= read -r answer && [ -n "$answer" ] || return 0
+    if [ "${#answer}" -gt 256 ] || ! chosen=$(printf '%s\n' "$snapshot" | jq -ce --arg input "$answer" '
+        .candidates as $all | $input | select(test("^[1-9][0-9]{0,5}(,[1-9][0-9]{0,5})*\\z")) |
+        split(",") | select(length==(unique|length)) | map($all[tonumber-1]) | select(all(.[];.!=null)) |
+        {candidates:.,estimated_bytes:(map(.bytes)|add),protected:0}'); then
+        fail 2 selection 'Sélection invalide ou répétée. Aucune suppression.'; return 2
+    fi
+    echo 'Sélection définitive · suppression irréversible :'
+    printf '%s\n' "$chosen" | cleanup_show || return 1
+    count=$(printf '%s\n' "$chosen" | jq -r '.candidates|length') || return 1
+    phrase="SUPPRIMER $count"
+    has_volume=$(printf '%s\n' "$chosen" | jq -r 'any(.candidates[];.kind=="volume")') || return 1
+    [[ $has_volume == true || $has_volume == false ]] || return 1
+    if [ "$has_volume" = true ]; then
+        echo 'Des données seront perdues. Confirmer seulement après sauvegarde et essai de restauration.'
+        phrase="SAUVEGARDE $phrase"
+    fi
+    printf 'Taper exactement « %s » pour continuer : ' "$phrase"
+    if ! IFS= read -r answer || [ "$answer" != "$phrase" ]; then echo 'Annulé.'; return 0; fi
+    lock_run guest || { fail 3 lock 'Verrou de maintenance indisponible.'; return 3; }
+    list=$(printf '%s\n' "$chosen" | jq -c '.candidates[]') || return 1
+    while IFS= read -r item; do
+        # Nouvelle mesure juste avant chaque DELETE, y compris si une couche
+        # vient de changer de taille après la suppression précédente.
+        if ! fresh=$(cleanup_snapshot 2>/dev/null) || ! printf '%s\n' "$fresh" | jq -e --argjson row "$item" \
+            '[.candidates[]|select(.==$row)]|length==1' >/dev/null; then
+            fail 3 changed 'État modifié ou indisponible. Arrêt du lot ; refaire le bilan.'; return 3
+        fi
+        kind=$(printf '%s\n' "$item" | jq -er .kind) || return 1
+        key=$(printf '%s\n' "$item" | jq -er .key) || return 1
+        if ! cleanup_remove "$kind" "$key" 2>/dev/null; then
+            fail 1 uncertain "Suppression non confirmée : $key. Arrêt, vérifier avant toute reprise."; return 1
+        fi
+        printf 'Suppression vérifiée : %s\n' "$key"
+    done <<EOF
+$list
+EOF
+}
+
+cleanup_report() (
+    local snapshot
+    if [ "$interactive" = true ]; then
+        if ! menu_terminal || ! is_root || [ "$role" = pve-host ] || ! menu_supported; then
+            fail 3 cleanup_denied 'Suppression : terminal root dans un invité Debian ou Ubuntu requis.'; return 3
+        fi
+    fi
+    snapshot=$(cleanup_snapshot 2>/dev/null) || { fail 1 cleanup_inventory 'Vérifier Docker, les tailles et son historique. Aucune suppression.'; return 1; }
+    if [ "$json" = true ]; then printf '%s\n' "$snapshot"; return; fi
+    echo 'Nettoyage Docker · aucun élément sélectionné'
+    echo 'Seuls les rattachements mémorisés sont connus. Examiner aussi les usages intermittents.'
+    printf '%s\n' "$snapshot" | cleanup_show || return 1
+    if [ "$interactive" = true ] && printf '%s\n' "$snapshot" | jq -e '.candidates|length>0' >/dev/null; then
+        cleanup_select
+    fi
+)
+
+# Portainer : ni clé, ni corps de requête dans argv. Le fd 4 conserve stdin
+# pendant que le tube privé des en-têtes devient le fd 3 de curl.
+port_http() {
+    local route=$1 response
+    shift
+    response=$({
+        { if [ "$route" != system/status ]; then printf 'X-API-Key: %s\n' "$PORTAINER_API_KEY"; fi; } |
+            curl -q --silent --fail --proto '=https' --noproxy '*' --globoff --max-redirs 0 \
+                --connect-timeout 5 --max-time 120 --max-filesize 16777216 --write-out '\n%{http_code}' \
+                --header @/dev/fd/3 "$@" "$origin/api/$route" 3<&0 <&4 4<&-
+    } 4<&0) || return 1
+    [ "${response##*$'\n'}" = 200 ] || return 1
+    printf '%s' "${response%$'\n'*}" | jq -ces 'select(length==1)|.[0]|select(type=="array" or type=="object")'
+}
+
+port_endpoints() {
+    port_http endpoints | jq -ce '
+        select(type=="array" and all(.[];
+            (.Id|type=="number" and .>0 and .<=2147483647 and floor==.) and
+            (.Name|type=="string" and length>0 and (test("[[:cntrl:]]")|not)))) |
+        select(length==(unique_by(.Id)|length) and length==(unique_by(.Name)|length))'
+}
+
+port_resolve() {
+    local endpoints stacks
+    instance=$(port_http system/status | jq -ce 'select((.Version|test("^2[.](39|42)[.][0-9]+\\z")) and (.InstanceID|type=="string" and length>0))|[.Version,.InstanceID]') || return 1
+    endpoints=$(port_endpoints) || return 1
+    if [ -z "$endpoint" ]; then
+        printf '%s' "$endpoints" | jq -c '{read_only:true,endpoints:map(.Name)}'
+        return
+    fi
+    eid=$(printf '%s' "$endpoints" | jq -er --arg name "$endpoint" '.[] |
+        select(.Name==$name and .Type==1 and .Status==1 and .URL=="unix:///var/run/docker.sock") | .Id') || return 3
+    proxy=endpoints/$eid/docker
+    port_http "$proxy/version" | jq -e 'all(.Version,.ApiVersion; type=="string" and length>0)' >/dev/null || return 1
+    engine=$(port_http "$proxy/info" | jq -ce 'select(.Swarm.LocalNodeState=="inactive")|.ID|select(type=="string" and length>0)') || return 3
+    stacks=$(port_http stacks | jq -ce --argjson e "$eid" '
+        def id: type=="number" and .>0 and .<=2147483647 and floor==.;
+        select(type=="array" and all(.[]; (.Id|id) and (.EndpointId|id) and
+            (.Name|type=="string" and length>0 and (test("[[:cntrl:]]")|not)))) |
+        select(length==(unique_by(.Id)|length)) | map(select(.EndpointId==$e)) |
+        select(length==(unique_by(.Name)|length))') || return 3
+    if [ -z "$stack" ]; then
+        printf '%s' "$stacks" | jq -c '{read_only:true,stacks:map(.Name)}'
+        return
+    fi
+    sid=$(printf '%s' "$stacks" | jq -er --arg s "$stack" '.[]|select(.Name==$s and .Type==2 and .Status==1)|.Id') || return 3
+    listed=$(printf '%s' "$stacks" | jq -ce --argjson id "$sid" '.[]|select(.Id==$id)' | port_metadata) || return 3
+}
+
+# Les paires et le fichier restent encodés en JSON, y compris les LF finaux.
+port_metadata() {
+    jq -ceS --arg phase "${1:-active}" --arg s "$stack" --argjson id "$sid" --argjson e "$eid" '
+        select(.Id==$id and .Name==$s and .EndpointId==$e and .Type==2 and
+            (.Status==1 or ($phase=="pending" and .Status==3)) and
+            (.DeploymentStatus==null or (.DeploymentStatus[-1].Status==.Status and
+                (.DeploymentStatus[-1].Time|type=="number") and .DeploymentStatus[-1].Message==null)) and
+            .CurrentDeploymentInfo==null and .SwarmId=="" and .EntryPoint=="docker-compose.yml" and .FromAppTemplate==false and
+            has("GitConfig") and .GitConfig==null and has("AutoUpdate") and .AutoUpdate==null and
+            has("AdditionalFiles") and (.AdditionalFiles==null or .AdditionalFiles==[]) and
+            (keys|any(test("edge";"i"))|not) and (.UpdateDate|type=="number" and .>=0) and
+            (.Env|type=="array" and length==(unique_by(.name)|length) and all(.[];
+                keys==["name","value"] and (.name|test("^[a-zA-Z_][a-zA-Z0-9_]*\\z")) and
+                (.value|type=="string" and (test("^\\*+$")|not))))) | {Env,UpdateDate}'
+}
+
+port_snapshot() {
+    local meta file
+    meta=$(port_http "stacks/$sid" | port_metadata) || return 3
+    [ "$meta" = "$listed" ] || return 3
+    file=$(port_http "stacks/$sid/file" | jq -ce '.StackFileContent|select(type=="string" and length>0)') || return 3
+    printf '%s\n' "$meta" "$file" | jq -csS '.[0]+{StackFileContent:.[1]}'
+}
+
+port_services() {
+    # Pas de lecture de fichiers annexes, de modèle distant ni de .env local.
+    printf '%s' "$port_state" | jq -ej '.StackFileContent | select(
+        test("include|extends|env_file|label_file|profiles|portainer|\\\\|!reset|!override";"i")|not)' |
+        env -i PATH="$PATH" HOME=/nonexistent docker compose --env-file /dev/null -p "$stack" -f - \
+            config --no-interpolate --no-env-resolution --format json |
+        jq -ceS '.services|select(type=="object" and length>0 and all(to_entries[];
+            (.key|test("^[a-zA-Z0-9][a-zA-Z0-9_.-]*\\z")) and (.value|
+            .build==null and .profiles==null and .scale==null and .deploy.replicas==null and
+            (.image|type=="string" and test("^[a-zA-Z0-9][a-zA-Z0-9_:@./-]*\\z") and
+             (test("portainer|/\\.\\.?(/|$)";"i")|not)))))|map_values(.image)'
+}
+
+port_containers() {
+    local rows ids id inventory
+    inventory=$(port_http "$proxy/containers/json?all=1") || return 3
+    rows=$(printf '%s\n' "$services" "$inventory" | jq -cseS --arg s "$stack" '
+        .[0] as $wanted | .[1] |
+        select(type=="array" and all(.[]; has("Labels") and (.Labels==null or (.Labels|type=="object")))) |
+        map(select(.Labels["com.docker.compose.project"]==$s) |
+            {id:.Id,service:.Labels["com.docker.compose.service"],image:.Image,state:.State,names:.Names}) |
+        sort_by(.service)|select(map(.service)==($wanted|keys) and length==(unique_by(.id)|length) and
+            all(.[]; .state=="running" and (.id|test("^[a-f0-9]{64}\\z")) and .image==$wanted[.service] and
+                (.names|type=="array" and length>0 and all(.[];type=="string" and (test("portainer";"i")|not)))))') || return 3
+    ids=$(printf '%s' "$rows" | jq -er '.[].id') || return 3
+    for id in $ids; do
+        port_http "$proxy/containers/$id/json" | jq -ceS --arg id "$id" '
+            select(.Id==$id and (.RestartCount|type=="number") and (.Mounts|type=="array") and
+                (.State|.Running==true and .Status=="running" and .Restarting==false and .Paused==false and
+                 (has("Health")==false or .Health.Status=="healthy"))) |
+            {Id,Image,RestartCount,Mounts:(.Mounts|sort_by(.Destination)),health:.State.Health.Status}' || return 3
+    done
+}
+
+port_wait() {
+    local state tries=30
+    while [ "$tries" -gt 0 ]; do
+        state=$(port_http "stacks/$sid" --max-time 10) || return 1
+        printf '%s' "$state" | port_metadata pending >/dev/null || return 1
+        if printf '%s' "$state" | jq -e '.Status==1' >/dev/null; then
+            printf '%s' "$state" | jq -e '(.DeploymentStatus|map(.Status))==[3,1] and
+                .DeploymentStatus[0].Time>=.UpdateDate and .DeploymentStatus[1].Time>=.DeploymentStatus[0].Time' >/dev/null
+            return
+        fi
+        tries=$((tries-1))
+        sleep 2 || return 1
+    done
+    return 1
+}
+
+port_verify_images() {
+    local refs ref actual expected
+    refs=$(printf '%s' "$services" | jq -er 'to_entries|sort_by(.key)|.[].value') || return 1
+    actual=$(printf '%s\n' "$port_after" | jq -er '.Image') || return 1
+    expected=$(while IFS= read -r ref; do
+        port_http "$proxy/images/$ref/json" | jq -er '.Id|select(test("^sha256:[a-f0-9]{64}\\z"))' || return 1
+    done <<EOF
+$refs
+EOF
+    ) || return 1
+    [ -n "$actual" ] && [ "$expected" = "$actual" ]
+}
+
+port_update() {
+    local reply port_after observed phase=active
+    case $instance in '["2.42.'*) phase=pending ;; esac
+    # Un seul PUT, même si sa réponse est perdue. Réconciliation en GET.
+    reply=$(printf '%s' "$port_state" | jq -ce '{Env,StackFileContent,Prune:false,RepullImageAndRedeploy:true}' |
+        port_http "stacks/$sid?endpointId=$eid" --request PUT --header 'Content-Type: application/json' --data-binary @- |
+        port_metadata "$phase") || reply=''
+    if [ "$phase" = pending ]; then port_wait || return 1; fi
+    port_resolve && [ "$instance:$eid:$engine:$sid" = "$identity" ] || return 1
+    observed=$(port_snapshot) || return 1
+    port_after=$(port_containers) || return 1
+    # Une stack active ne prouve pas que les nouvelles images sont utilisées.
+    port_verify_images || return 1
+    [ -n "$reply" ] || return 1
+    printf '%s\n' "$port_state" "$reply" "$observed" | jq -es '
+        length==3 and .[2].UpdateDate>.[0].UpdateDate and (.[2]|del(.StackFileContent))==.[1] and
+        (.[0]|del(.UpdateDate))==(.[2]|del(.UpdateDate))' >/dev/null || return 1
+    printf '%s\n' "$port_before" "$port_after" | jq -es '
+        (length/2) as $n | .[:$n] as $a | .[$n:] as $b | $n>0 and all(range($n); . as $i |
+        $a[$i].Mounts==$b[$i].Mounts and $a[$i].health==$b[$i].health and
+        ($b[$i].RestartCount==0 or ($a[$i].Id==$b[$i].Id and $a[$i].RestartCount==$b[$i].RestartCount)))' >/dev/null || return 1
+    printf '%s' "$services" | jq -ce '{read_only:false,verified:true,services:keys}'
+}
+
+port_query() {
+    local eid proxy engine sid instance identity listed
+    case $role:$os in vm:debian|vm:ubuntu|lxc:debian|lxc:ubuntu) ;; *) return 3 ;; esac
+    case $mode in plan|apply) ;; *) return 3 ;; esac
+    if [ -n "$stack" ]; then
+        command -v docker >/dev/null && command -v env >/dev/null || return 3
+        [ -n "$endpoint" ] && [ "$stack" != all ] && [[ $stack != *portainer* ]] && [[ $stack =~ ^[a-z0-9][a-z0-9_-]*$ ]] || return 3
+    fi
+    if [ "$mode" = apply ]; then
+        [ "$backup_ok" = true ] && [ "$yes" = true ] && [ -n "$stack" ] &&
+            is_root && command -v flock >/dev/null && lock_run guest || return 3
+    fi
+    port_resolve || return $?
+    if [ -z "$stack" ]; then return 0; fi
+    local port_state services port_before
+    port_state=$(port_snapshot) || return 3
+    services=$(port_services) || return 3
+    port_before=$(port_containers) || return 3
+    if [ "$mode" = plan ]; then
+        printf '%s' "$services" | jq -ce '{read_only:true,services:keys}'
+        return
+    fi
+    identity=$instance:$eid:$engine:$sid
+    port_resolve && [ "$instance:$eid:$engine:$sid" = "$identity" ] || return 3
+    local current
+    current=$(port_containers) && [ "$current" = "$port_before" ] || return 3
+    current=$(port_snapshot) && [ "$current" = "$port_state" ] || return 3
+    port_update || return 1
+}
+
+portainer_report() (
+    set +x +a
+    set -o pipefail
+    export -n PORTAINER_API_KEY PORTAINER_BASE_URL
+    # Une variable locale Bash peut hériter du drapeau exporté du parent.
+    export -n response endpoints stacks listed meta file port_state services inventory rows port_before current reply port_after observed state
+    unset SSLKEYLOGFILE CURL_CA_BUNDLE SSL_CERT_FILE SSL_CERT_DIR
+    local origin=${PORTAINER_BASE_URL:-} result rc tool
+    local https_re='^https://[a-zA-Z0-9][a-zA-Z0-9.-]*(:[0-9]{1,5})?/?$'
+    if ! [[ $origin =~ $https_re && ${PORTAINER_API_KEY:-} =~ ^[a-zA-Z0-9._+/=-]+$ ]]; then
+        fail 3 portainer_config 'Origine HTTPS ou clé Portainer absente ou incorrecte.'; return 3
+    fi
+    origin=${origin%/}
+    for tool in curl jq; do
+        command -v "$tool" >/dev/null || { fail 3 prerequisites 'curl et jq requis.'; return 3; }
+    done
+    if result=$(port_query 2>/dev/null); then
+        if [[ $result == *"$PORTAINER_API_KEY"* ]]; then
+            fail 1 portainer_response 'Réponse non publiable.'; return 1
+        fi
+        if [ "$json" = true ]; then printf '%s\n' "$result"; return; fi
+        printf '%s' "$result" | jq -r '
+            if has("endpoints") then "Environnements Portainer · choisir --endpoint NOM", (.endpoints[]|"  · " + .)
+            elif has("stacks") then "Stacks visibles · choisir --stack NOM", (.stacks[]|"  · " + .)
+            else (if .read_only then "Services en marche · simulation, aucune écriture"
+                  else "Redéploiement vérifié · tester les applications" end), (.services[]|"  · " + .) end'
+    else
+        rc=$?
+        fail "$rc" portainer 'API, cible ou état non vérifié. Contrôler dans Portainer avant toute reprise.'; return "$rc"
+    fi
+)
+
 menu_terminal() {
     # La confirmation s'affiche sur stderr : les trois flux doivent être visibles.
     [ "$json" = false ] && [ -t 0 ] && [ -t 1 ] && [ -t 2 ]
@@ -1841,6 +2754,12 @@ menu_guest_choices() {
         if menu_has 2 && menu_tool localedef && menu_tool dpkg &&
             locale_scan '' && [ "$status" = missing ]; then menu_order=${menu_order}L; fi
     fi
+    if menu_tool jq; then
+        if menu_tool curl; then menu_order=${menu_order}5; fi
+        if menu_has 1 && menu_tool docker; then menu_order=${menu_order}6; fi
+        if menu_tool curl && menu_tool docker; then menu_order=${menu_order}78; fi
+        if menu_tool curl; then menu_order=${menu_order}9; fi
+    fi
     menu_order=${menu_order}4
 }
 
@@ -1854,8 +2773,14 @@ menu_guest_rows() {
     if menu_has 1; then menu_row 1 '1  Simuler APT            Sans actualiser les index'; fi
     if menu_has 2; then menu_row 2 '2  Vérifier les locales   Système et session'; fi
     if menu_has 3; then menu_row 3 '3  Aperçu cron            Simulation quotidienne, sans installer'; fi
-    if menu_has M || menu_has L; then
-        printf '\n  %sAvec confirmation%s  /  root · seul OUI autorise une écriture\n\n' "$yellow" "$reset"
+    if menu_has 5; then menu_row 5 '5  Agents et bureaux      Vérifier les versions en ligne'; fi
+    if menu_has 6; then menu_row 6 '6  Docker et Compose      Paquets APT, index locaux'; fi
+    if menu_has 7; then menu_row 7 '7  Conteneurs et données  Images et volumes, sans purge'; fi
+    if menu_has 9; then menu_row 9 '9  Portainer             Lister les environnements HTTPS'; fi
+    if menu_has 8 && { ! is_root || ! menu_tool flock; }; then menu_row 8 '8  Espace récupérable    Estimation sans suppression'; fi
+    if menu_has M || menu_has L || { menu_has 8 && is_root && menu_tool flock; }; then
+        printf '\n  %sAvec confirmation%s  /  root · lire la confirmation demandée\n\n' "$yellow" "$reset"
+        if menu_has 8 && is_root; then menu_row 8 '8  Nettoyage Docker       Choisir et confirmer, rien par défaut'; fi
         if menu_has M; then menu_row M 'M  Mettre à jour          Voir le plan APT avant de confirmer'; fi
         if menu_has L; then menu_row L 'L  Générer les locales    Seulement les manquantes du système'; fi
     else
@@ -1872,6 +2797,11 @@ menu_guest_action() {
     case $choice in
         0) return 0 ;;
         1) local_upgrade ;;
+        5) online=true; agents_report ;;
+        6) engine_report ;;
+        7) docker_report ;;
+        8) if is_root && menu_tool flock; then interactive=true; fi; cleanup_report ;;
+        9) portainer_report ;;
         2) mode=check; locales_action '' ;;
         3)
             printf 'Simulation APT quotidienne · heure locale HH:MM (Entrée : annuler) : '
@@ -1883,6 +2813,11 @@ menu_guest_action() {
             if menu_has 1; then echo '  upgrade --plan        Simulation APT sur les index locaux'; fi
             if menu_has 2; then echo '  locales --check       Comparer le système et la session'; fi
             if menu_has 3; then echo '  schedule --at 03:15   Aperçu cron uniquement'; fi
+            if menu_has 5; then echo '  agents --online       Versions publiques des applications'; fi
+            if menu_has 6; then echo '  engine --plan         Docker et Compose par APT'; fi
+            if menu_has 7; then echo '  docker --online       Comparer les images sur Docker Hub'; fi
+            if menu_has 8; then echo '  cleanup --plan        Estimation des ressources détachées'; fi
+            if menu_has 9; then echo '  portainer             Environnements puis --endpoint NOM'; fi
             if menu_has M; then echo '  upgrade --apply       Actualiser et mettre à jour après confirmation'; fi
             if menu_has L; then echo '  locales --fix         Générer les locales absentes après confirmation'; fi
             echo 'Ajouter --json pour un agent. Aide complète : --help.' ;;
@@ -1936,13 +2871,14 @@ menu_text() {
 
 # Bash uniquement à l'exécution ; le fichier entier doit rester lisible par ash.
 menu_ansi() {
-    local size
+    local size minimum=22
+    if [ "$role" != pve-host ] && menu_has 5; then minimum=27; fi
     case ${TERM:-dumb} in dumb|unknown) return 1 ;; esac
     [ -n "$blue" ] || return 1
     tty_mode=$(stty -g 2>/dev/null) || return 1
     size=$(stty size 2>/dev/null) || return 1
     # Certains pseudo-terminaux ne renseignent pas la taille.
-    [ "$size" = '0 0' ] || { [ "${size% *}" -ge 22 ] && [ "${size#* }" -ge 72 ]; }
+    [ "$size" = '0 0' ] || { [ "${size% *}" -ge "$minimum" ] && [ "${size#* }" -ge 72 ]; }
 }
 
 menu_close() {
@@ -2108,9 +3044,17 @@ interactive_menu() {
 }
 
 main() {
+    # Garder la clé dans ce shell uniquement, avant les premières sondes.
+    if [ -n "${BASH_VERSION:-}" ]; then
+        set +a
+        export -n PORTAINER_API_KEY PORTAINER_BASE_URL
+    else
+        unset PORTAINER_API_KEY PORTAINER_BASE_URL
+    fi
     local role os arg action='' json=false color=auto session_all=${LC_ALL:-}
     local mode='' yes=false include='' exclude='' auto=false backup=''
     local at='' day='' install=false with_update=false
+    local endpoint='' interactive=false online=false remember=false stack='' backup_ok=false allow_portainer=false original_path=$PATH
     local argc=$# homelab=false upgrade_host=false hide_nag=false disable_ha=false reboot_needed=false
     export LC_ALL=C
     PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -2122,8 +3066,22 @@ main() {
             --version)
                 if [ "$json" = true ]; then printf '{"version":"%s"}\n' "$VERSION"; else printf '%s\n' "$VERSION"; fi
                 return ;;
-            check|menu|post-install|locales|upgrade|guests|schedule|self-update)
+            check|menu|post-install|locales|upgrade|guests|schedule|self-update|engine|agents|docker|cleanup|portainer)
                 [ -z "$action" ] || { fail 2 usage 'Une seule action à la fois.'; return 2; }; action=$arg ;;
+            --interactive) interactive=true ;;
+            --remember) remember=true ;;
+            --online) online=true ;;
+            --backup-confirmed) backup_ok=true ;;
+            --allow-portainer) allow_portainer=true ;;
+            --endpoint)
+                case ${1:-} in ''|-*|*[[:cntrl:]]*) fail 2 usage 'Nom Portainer invalide.'; return 2 ;; esac
+                if [ -n "$endpoint" ] || [ "${#1}" -gt 128 ]; then fail 2 usage 'Un seul environnement Portainer.'; return 2; fi
+                endpoint=$1; shift ;;
+            --stack)
+                if [ -n "$stack" ] || ! printf '%s\n' "${1:-}" | grep -Eq '^[a-z0-9][a-z0-9_-]{0,62}$' || [ "${1:-}" != "$(printf '%s' "${1:-}" | tr -cd 'a-z0-9_-')" ]; then
+                    fail 2 usage 'Nom de projet Compose invalide.'; return 2
+                fi
+                stack=$1; shift ;;
             --install) install=true ;; --with-update) with_update=true ;;
             --homelab)
                 [ "$homelab" = false ] || { fail 2 usage 'Profil Homelab répété.'; return 2; }
@@ -2177,8 +3135,28 @@ main() {
     if [ "$action" != schedule ] && { [ -n "$at$day" ] || [ "$install" = true ] || [ "$with_update" = true ]; }; then
         fail 2 usage 'Options de planning réservées à schedule.'; return 2
     fi
+    if [ "$interactive" = true ] && { [ "$action" != cleanup ] || [ -n "$mode" ] || ! menu_terminal; }; then
+        fail 2 usage 'cleanup --interactive exige un terminal, sans autre mode ni JSON.'; return 2
+    fi
+    if [ "$remember" = true ] && { [ "$action" != docker ] || [ -n "$stack$mode" ] || [ "$online" = true ]; }; then
+        fail 2 usage 'Utiliser docker --remember seul.'; return 2
+    fi
+    if { [ "$allow_portainer" = true ] && { [ -z "$stack" ] || [ "$stack" = all ] || [ "$mode" != apply ]; }; } ||
+        { [ "$online" = true ] && [ "$mode" = apply ]; }; then
+        fail 2 usage 'Portainer exige une cible individuelle ; --online réservé au diagnostic.'; return 2
+    fi
+    case $action:$online in agents:*|docker:*|*:false) ;; *) fail 2 usage '--online : agents ou docker.'; return 2 ;; esac
+    if [ "$action" = portainer ]; then
+        if [ "$allow_portainer" = true ] || [ "$stack" = all ] || { [ -n "$stack" ] && [ -z "$endpoint" ]; } ||
+            { [ "$mode" = apply ] && [ -z "$stack" ]; }; then
+            fail 2 usage 'Portainer : choisir --endpoint NOM puis --stack NOM, jamais un lot.'; return 2
+        fi
+    elif [ -n "$endpoint" ] || { [ -n "$stack" ] && [ "$action" != docker ]; }; then
+        fail 2 usage 'Vérifier --endpoint ou --stack.'; return 2
+    fi
+    case $action:$backup_ok in engine:*|docker:*|portainer:*|*:false) ;; *) fail 2 usage 'Option réservée aux mises à jour Docker.'; return 2 ;; esac
     case $action:$mode in
-        locales:|locales:check|locales:fix|guests:locales) ;;
+        agents:check|locales:|locales:check|locales:fix|guests:locales) ;;
         locales:*|*:check|*:fix|*:locales) fail 2 usage 'Mode incompatible avec la commande.'; return 2 ;;
     esac
     if [ -n "$backup" ]; then
@@ -2192,6 +3170,31 @@ main() {
     if [ "$action" != guests ] && [ "$action" != schedule ] && { [ -n "$include$exclude" ] || [ "$auto" = true ]; }; then
         fail 2 usage 'Les filtres sont réservés aux invités PVE.'; return 2
     fi
+    case $action in
+        agents|engine|docker|cleanup|portainer)
+            if [ -z "${BASH_VERSION:-}" ] || ! command -v jq >/dev/null; then
+                fail 3 prerequisites 'Bash et jq requis pour ce bilan.'; return 3
+            fi
+            case $action:$mode in
+                portainer:|portainer:plan|portainer:apply|cleanup:|cleanup:plan|agents:|agents:check|engine:|engine:plan|engine:apply|docker:|docker:plan|docker:apply) ;;
+                *) fail 2 usage 'Mode incompatible.'; return 2 ;;
+            esac
+            if [ "$mode" = apply ]; then
+                if [ "$yes" != true ] || [ "$backup_ok" != true ] || { [ "$action" = docker ] && [ -z "$stack" ]; }; then
+                    fail 2 usage 'Exiger --apply --yes --backup-confirmed et une cible pour Docker.'; return 2
+                fi
+                case $role:$os in lxc:debian|lxc:ubuntu|vm:debian|vm:ubuntu) ;; *) fail 3 unsupported 'Invité Debian ou Ubuntu requis.'; return 3 ;; esac
+            elif [ "$backup_ok" = true ]; then fail 2 usage 'Sauvegarde : application uniquement.'; return 2; fi
+            mode=${mode:-plan}
+            case $action in
+                portainer) portainer_report ;;
+                cleanup) cleanup_report ;;
+                docker) docker_report ;;
+                engine) engine_report ;;
+                agents) agents_report ;;
+            esac
+            return ;;
+    esac
     case ${action:-check} in
         menu)
             # En CLI, le processus qui reçoit HUP/TERM doit lui-même restaurer

@@ -14,13 +14,18 @@ if [[ ${1:-} == --tty ]]; then
     disk_stats() { echo '7340032 26'; }
     service_state() { echo absent; }
     is_root() { [[ $SCENARIO != user ]]; }
+    agents_report() { printf 'agents en ligne : %s\n' "$online"; }
+    engine_report() { printf 'moteur : %s\n' "$mode"; }
+    docker_report() { printf 'docker en ligne : %s\n' "$online"; }
+    cleanup_report() { printf 'assistant : %s\n' "$interactive"; }
+    portainer_report() { printf 'portainer : %s\n' "$mode"; }
     post_install() { exit 91; }
     guests() { exit 92; }
     write_cron() { exit 93; }
     # Contrôler aussi les raccourcis masqués sur une installation minimale.
     menu_tool() {
         case $SCENARIO:$1 in
-            minimal:apt-get|minimal:locale|no_lock:flock) return 1 ;;
+            minimal:apt-get|minimal:locale|minimal:jq|no_lock:flock) return 1 ;;
             *) return 0 ;;
         esac
     }
@@ -85,6 +90,18 @@ absent 'Mettre à jour'; absent 'Générer les locales'; [[ ! -s $root/log ]]
 guest=vm distro=ubuntu run 0 $'\e[B\n' menu
 seen 'VM · ubuntu'; seen 'simulation sur index locaux'; no_host
 [[ $(< "$root/log") == vm:plan ]]
+run 0 $'5\n'
+seen 'agents en ligne : true'
+run 0 $'6\n'
+seen 'moteur : plan'
+term=dumb run 0 $'7\n'
+seen 'docker en ligne : false'
+run 0 $'8\n'
+seen 'assistant : false'
+scenario=root run 0 $'8\n'
+seen 'assistant : true'
+term=dumb run 0 $'9\n'
+seen 'portainer : plan'
 run 0 $'d\n2\n'
 seen 'Revenir au menu'; seen 'locales système disponibles'; no_host
 [[ ! -s $root/log ]]

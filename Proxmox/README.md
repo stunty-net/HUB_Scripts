@@ -1,4 +1,4 @@
-# Maintenance Proxmox 0.4.0 — version expérimentale
+# Maintenance Proxmox 0.6.0 — version expérimentale
 
 [Script autonome](maintenance.sh) · [Retour au dépôt](../README.md)
 
@@ -28,7 +28,7 @@ Le diagnostic affiche le rôle de la machine, le disque, les outils installés e
 
 **Plein écran.** Sélectionner une ligne avec **↑ ↓** ou sa touche, puis valider avec **Entrée**. Au départ, **Quitter** est sélectionné. **D** actualise le diagnostic ; **Entrée** revient au menu. **Q** quitte immédiatement. Les choix ne sont pas des confirmations.
 
-**Menu texte.** Avec `./maintenance.sh menu --no-color`, saisir une touche affichée ou **Q**, puis **Entrée**. **Entrée** seule quitte. Les flèches et **D** sont réservés au plein écran. Même repli avec `NO_COLOR=1`, un `TERM` absent, `dumb` ou `unknown`, si `stty` est indisponible ou si la taille annoncée est inférieure à 72 colonnes ou 22 lignes. Sur PVE, pour personnaliser sans écran interactif, utiliser les options individuelles ci-dessous.
+**Menu texte.** Avec `./maintenance.sh menu --no-color`, saisir une touche affichée ou **Q**, puis **Entrée**. **Entrée** seule quitte. Les flèches et **D** sont réservés au plein écran. Même repli avec `NO_COLOR=1`, un `TERM` absent, `dumb` ou `unknown`, si `stty` est indisponible ou si la taille annoncée est inférieure à 72 colonnes ou 22 lignes (27 avec le choix 5). Sur PVE, pour personnaliser sans écran interactif, utiliser les options individuelles ci-dessous.
 
 ### Dans un CT LXC ou une VM Debian/Ubuntu
 
@@ -39,11 +39,81 @@ Le menu agit **uniquement dans cet invité**. Pas de configuration de l’hôte,
 | **1 · Simuler APT** | Voir les mises à jour selon les index locaux, sans les actualiser. Un bilan vide ne garantit pas des index récents. |
 | **2 · Vérifier les locales** | Comparer les réglages système, la session et les locales disponibles, sans rien générer. |
 | **3 · Aperçu cron** | Saisir une heure locale `HH:MM` pour voir la ligne de simulation quotidienne. Entrée vide annule. Aucun planning installé. |
+| **5 · Agents et bureaux** | Comparer les versions en ligne sans installer. |
+| **6 · Docker et Compose** | Vérifier les paquets sur les index APT locaux. |
+| **7 · Conteneurs et données** | Examiner les projets, images et volumes sans purge. |
+| **8 · Nettoyage Docker** | Estimation ; en root avec `flock`, sélection et confirmation distincte. |
+| **9 · Portainer** | Lister les environnements accessibles via HTTPS, sans redéploiement. |
 | **M · Mettre à jour** | En root : vérifier la simulation, les sauvegardes et la fenêtre de maintenance. Un plan bloqué arrête l’opération. Après `OUI`, APT actualise les index, recalcule le plan et applique uniquement si les contrôles passent. La liste peut changer et des services peuvent redémarrer. |
 | **L · Générer les locales** | En root, si des locales système manquent et que les outils sont présents. Vérifier les noms avant de taper `OUI`. Un écart SSH seul ne propose pas cette correction. |
 | **4 · Aide** / **0 · Quitter** | Retrouver les commandes locales ou quitter sans modification. |
 
 **M** et **L** exigent aussi `flock`. Le choix d’une ligne n’autorise aucune écriture. **Entrée** à la demande de confirmation annule. La commande directe `upgrade --apply` n’affiche pas le premier aperçu : lancer `upgrade --plan` séparément si nécessaire.
+
+## Agents CLI, harness et bureaux Linux
+
+`./maintenance.sh agents` repère les outils **du compte courant** sans les lancer. `./maintenance.sh agents --online --json` compare les versions disponibles pour les outils détectés, sans installer. Bash, `jq`, coreutils et, pour le réseau, `curl` avec certificats HTTPS. Lancer depuis le compte de l’utilisateur, pas avec `sudo` pour rechercher ses applications.
+
+- Claude Code, Codex, Gemini CLI, OpenCode, GitHub Copilot CLI, Hermes Agent, OpenClaw, Pi et Aider : recherche dans le PATH, lecture des métadonnées reconnues (npm, environnement Python, répertoires de versions ou version de base de l’installation standard Hermes). Le relais Copilot de VS Code ne suffit pas à prouver l’installation de la CLI.
+- VS Code, OpenCode Desktop, Hermes Desktop, Cursor, Windsurf et lanceurs Linux `claude-desktop` / `codex-desktop` : indications tirées de `dpkg`, des fichiers `.desktop` ou d’un exécutable. Une entrée de menu ne garantit pas une installation fonctionnelle ni officielle. Pas d’inventaire des postes distants.
+- `--online` consulte des métadonnées publiques de npm, PyPI, GitHub ou Microsoft. Les requêtes révèlent les noms des outils recherchés. `newer_upstream` signale une publication plus récente, pas forcément disponible dans le canal installé. `same` compare des numéros, pas les correctifs locaux. `manual`, `unknown`, `offline`, `unavailable` et `not_detected` ne prouvent pas qu’un logiciel est à jour. Utiliser le canal indiqué et vérifier sa provenance ; aucun agent n’est redémarré.
+
+## Docker, Compose et Portainer
+
+Dans l’invité concerné, avec Bash et `jq`. `check`, `upgrade`, `guests` et cron ne lancent pas ces opérations. Un client installé, un service actif et un conteneur sain sont trois vérifications différentes.
+
+```bash
+./maintenance.sh engine --plan         # paquets Docker et Compose, index APT locaux
+./maintenance.sh docker                # conteneurs, projets, images et volumes locaux
+./maintenance.sh docker --online       # comparer les images aux empreintes de Docker Hub
+./maintenance.sh docker --stack all --plan --json
+```
+
+**Lecture.** `docker` utilise `curl` sur `/var/run/docker.sock`, jamais un contexte distant ni une clé Portainer. Le socket donne des droits équivalents à root : en cas de refus, ne pas élargir les permissions. Un inventaire incomplet est une erreur, pas une liste vide. Les conteneurs isolés, arrêtés et Portainer sont inclus. Avec `--stack NOM` ou `all`, la liste des conteneurs est filtrée ; les ressources non rattachées restent évaluées sur le moteur entier. `--online` envoie les références compatibles à Docker Hub via Buildx (40 références au maximum). `same` indique une empreinte connue, `different` une différence, pas nécessairement une version plus récente ; `pinned`, `unknown` et `unchecked` ne valent pas « à jour ». Aucun pull pendant le diagnostic.
+
+**À conserver.** Les références des conteneurs arrêtés comptent. Les images avec tag, les volumes portant un label de projet Compose et les objets marqués `maintenance.keep=true` sont protégés. Pour tenir compte d’un usage intermittent, lancer périodiquement `./maintenance.sh docker --remember` en root : cette option seule mémorise les ID d’images et noms de volumes rattachés, dans `/var/lib/proxmox-maintenance-docker/usage.json`. Les bilans protègent tout rattachement observé dans les 90 derniers jours. Si le dossier privé de l’historique existe mais reste inaccessible, le bilan est refusé. Sans relevé, pas d’historique ; une utilisation entre deux relevés peut échapper au bilan. Un volume détaché peut contenir la seule copie d’une base. **Aucune purge dans `docker`**, même avec `--apply`. Le nettoyage est une commande interactive séparée.
+
+**Intervenir volontairement.** Uniquement en root dans un CT ou une VM Debian/Ubuntu, pendant une fenêtre de maintenance, après sauvegarde et essai de restauration. `--backup-confirmed` est une attestation de l’opérateur, pas un contrôle de sauvegarde. Lancer une opération à la fois. Ne pas intervenir depuis un agent hébergé par la stack ou le moteur à redémarrer.
+
+- Pour les paquets, `./maintenance.sh engine --apply --yes --backup-confirmed`. Le moteur peut redémarrer. Cela ne remplace pas les images des conteneurs. Les binaires installés manuellement ne sont pas gérés par APT.
+- Pour Compose, fournir **la source de déploiement autorisée**, pas une copie approximative, dans `/etc/proxmox-maintenance/stacks/NOM/compose.yaml`. Fichier régulier et chemin root sans lien ni écriture groupe/autres. Utiliser uniquement des projets locaux de confiance, autonomes, avec toutes leurs dépendances protégées. Le script n’importe pas le fichier `.env` implicite. Ne pas enregistrer de projet administré par Portainer, GitOps ou Swarm, ni une base nécessitant une migration. Vérifier les tags, les volumes, la compatibilité des versions, l’espace du stockage Docker et le plan de retour. Un tag flottant peut changer de majeure.
+- `./maintenance.sh docker --stack NOM --apply --yes --backup-confirmed` : contrôler les services déjà actifs, noms d’images et empreintes de configuration, récupérer les images puis appliquer avec Compose moderne (`up --wait`, sans build ni nouveau pull). Une seule instance par service ; pas de profil, build, service arrêté ou protégé. Avant le téléchargement et le redéploiement, puis après, le script compare type, source résolue, destination et mode de lecture des montages. Un volume anonyme ou ambigu bloque l’opération. Il vérifie ensuite les ID d’images. Sans healthcheck, un état « démarré » ne prouve pas que le service répond. Tester l’application.
+- `--stack all` traite uniquement les projets `registered` (fichier détecté, validation complète à l’application), en série. `manual`, `protected` et `portainer` sont exclus. Un échec arrête le lot sans annuler les opérations déjà faites : contrôler les services et le champ `verified` avant de reprendre. Les contrôles ne sont pas une transaction ; aucun autre administrateur ne doit changer la configuration ou les images en parallèle.
+- Pour le serveur **Portainer CE/EE** déployé par Compose local, sauvegarder `/data`, puis cibler son projet par nom avec `--allow-portainer` en plus. Le montage `/data` est requis. Pour une stack gérée par Portainer, utiliser sa propre source dans Portainer. Un conteneur isolé créé avec `docker run` reste en diagnostic : le script ne devine ni ses secrets ni ses options de démarrage.
+
+## Nettoyage Docker local : estimer avant de choisir
+
+`./maintenance.sh cleanup --plan` (ou `--json`) ne supprime rien. Le bilan joint l’inventaire et les tailles de l’API Docker locale (`system/df`, réponses classiques ou `Items` depuis l’API 1.52). Il soustrait les couches partagées connues et additionne les tailles de volumes mesurées. **Estimation, pas promesse d’espace libre** : le cache de construction, les instantanés et les autres références peuvent modifier le résultat. Une mesure inconnue n’est pas assimilée à zéro. Le calcul peut solliciter le disque.
+
+- Images : uniquement sans tag, sans conteneur même arrêté, sans protection ni usage récent observé.
+- Volumes : uniquement pilote local sans options, sans référence ni label de projet Compose, **déjà marqués `maintenance.cleanup=true`**. Réserver ce label aux caches jetables dès leur création. Tous les autres volumes restent exclus. Ne pas recréer un volume pour ajouter ce label. `maintenance.keep=true` et les usages mémorisés restent prioritaires.
+- Aucun nettoyage de fichiers hôtes, conteneurs, réseaux, caches de construction, volumes distants ou ressources d’un endpoint Portainer. Le rapport `docker` permet aussi de voir les objets exclus.
+
+Pour intervenir sur un CT ou une VM Debian/Ubuntu, utiliser **8** en root avec `flock`, ou `./maintenance.sh cleanup --interactive` sur un terminal root. Vérifier les usages intermittents et les sauvegardes. Taper les numéros voulus séparés par des virgules ou **Entrée** pour annuler. Relire les identifiants et le total de la sélection, puis recopier la phrase affichée. Pour un volume, elle atteste aussi la sauvegarde et l’essai de restauration. `OUI`, `--yes`, `--apply`, JSON et cron ne permettent pas la suppression.
+
+Chaque cible est contrôlée à nouveau sous verrou, supprimée sans forçage, puis son absence est vérifiée. Le premier écart arrête la suite sans annuler les suppressions précédentes. Ne lancer aucune autre administration en parallèle : Docker ne permet pas de rendre la vérification et la suppression atomiques, notamment si un volume est recréé sous le même nom. Après une erreur, refaire le bilan avant toute reprise.
+
+## Portainer : une stack à la fois
+
+Dans un CT LXC ou une VM Debian/Ubuntu, fournir `PORTAINER_BASE_URL` (origine HTTPS seule, nom DNS ou IPv4, port facultatif) et `PORTAINER_API_KEY` **par l’environnement du processus** depuis un gestionnaire de secrets. Ne pas saisir la clé dans la commande. Utiliser un compte aux droits limités mais ayant une vue complète du projet. Vérifier la cible, la chaîne de confiance système et le nom du certificat ; aucun `.env`, proxy, suivi de redirection ou contournement TLS. Bash, curl ≥ 7.55, jq ≥ 1.6 et `/dev/fd` nécessaires. Pour une cible : plugin Docker Compose v2 avec `config --no-interpolate --no-env-resolution --format json`, utilisé hors moteur. L’application exige aussi root et `flock` sur le poste de maintenance.
+
+```bash
+./maintenance.sh portainer --json
+./maintenance.sh portainer --endpoint 'Docker local'
+./maintenance.sh portainer --endpoint 'Docker local' --stack app --plan
+# Après sauvegarde, essai de restauration et accord pour l’interruption :
+./maintenance.sh portainer --endpoint 'Docker local' --stack app --apply --backup-confirmed --yes
+```
+
+Les listes donnent les noms visibles, **pas** des autorisations de redéploiement. Choisir les noms exacts, jamais `all`. Le plan, implicite, ne fait que des GET et une analyse locale ; il ne prédit pas quelles images changeront. Le profil vérifié vise Portainer 2.39.x et 2.42.x, environnement Docker direct actif par socket Unix standard, Swarm inactif. Utiliser uniquement une stack active gérée dans l’éditeur : `Type=2`, fichier unique `docker-compose.yml`, ni Git, Edge, modèle ni mise à jour automatique. **Vérifier cette provenance avant de confirmer** : l’API traite le fichier téléversé et le texte de l’éditeur avec le même constructeur, sans conserver leur origine distincte. Ne pas confirmer en cas de doute. Ne jamais viser Portainer lui-même, même sous une image renommée.
+
+Le contrôle est volontairement restrictif : `Env` sous forme de liste `name`/`value` lisible, une image littérale par service, un conteneur par service, aucun projet incomplet, arrêté ou en mauvaise santé. Pas de build, profil, réplication explicite ni fichier annexe. Le filtrage préalable refuse aussi des occurrences dans les commentaires (notamment `portainer`, `include`, `extends`, `env_file`, `label_file`, `profiles` et les antislashs). Les données privées restent hors du rapport. Le mode texte énumère les environnements, les stacks ou les services ; `--json` fournit le bilan machine.
+
+Avant écriture, éviter tout changement concurrent : le verrou local ne couvre ni l’interface ni les autres postes. Le script résout à nouveau la cible et compare moteur, conteneurs, montages, état, fichier et variables ; la dernière lecture et l’écriture ne sont pas atomiques. Un seul `PUT /api/stacks/{id}?endpointId={endpoint}` restitue `StackFileContent` et `Env`, avec `Prune:false` et `RepullImageAndRedeploy:true`. Toutes les images peuvent changer. Pas de purge, de nouvelle tentative d’écriture ni de retour arrière automatique.
+
+`0` : liste, plan ou relecture technique vérifiée ; `2` : syntaxe ; `3` : prérequis, contexte ou précontrôle refusé ; `1` : erreur ou résultat non confirmé. Sur 2.39, une réponse de mise à jour encore en attente est un échec. Sur 2.42, attente bornée à 30 lectures de déploiement. La relecture exige une mise à jour plus récente, le même fichier, les mêmes variables et montages, les ID attendus des images sur le moteur, les services attendus en marche et une santé positive si définie. Une santé encore en démarrage, une réponse perdue ou une date inchangée peuvent donc produire un échec **après** écriture. Vérifier dans Portainer avant toute reprise. Même après succès, tester l’application depuis le client et vérifier les données ; conserver les images et sauvegardes nécessaires au retour arrière.
+
+Contrats : [PUT 2.39](https://github.com/portainer/portainer/blob/2.39.0/api/http/handler/stacks/stack_update.go), [PUT 2.42](https://github.com/portainer/portainer/blob/2.42.0/api/http/handler/stacks/stack_update.go), [états de déploiement](https://github.com/portainer/portainer/blob/2.42.0/api/stacks/stackutils/stack_status.go), [constructeur des stacks fichier](https://github.com/portainer/portainer/blob/2.42.0/api/stacks/stackbuilders/compose_file_builder.go), [schéma Portainer](https://github.com/portainer/portainer/blob/2.42.0/api/portainer.go), [Docker Compose config](https://docs.docker.com/reference/cli/docker/compose/config/).
 
 ## Après installation de l’hôte
 
@@ -132,4 +202,4 @@ Avec `--backup`, le script compare une archive récente du bon type et VMID à l
 
 **Mise à jour du script.** `self-update` vérifie `Proxmox/maintenance.sh` et sa signature détachée `Proxmox/maintenance.sh.sig` dans `stunty-net/HUB_Scripts` sur `main` via GitHub Raw. Le script seul ne suffit pas. Il faut une publication signée, HTTPS, `curl` ou GNU Wget, `gpgv` et un trousseau binaire `/etc/proxmox-maintenance.gpg` fourni séparément et limité à la clé approuvée. Ne jamais exécuter directement un téléchargement. `self-update --apply --yes` conserve une copie `.previous`. Avec le nouveau cron, `schedule --with-update` n'autorise ce remplacement qu'après réussite du travail et de `logger`, même si APT est en simulation. Ne pas l'activer avant d'avoir vérifié la chaîne de publication.
 
-**Validation.** Les tests `tests/*.test.sh` s’exécutent avec Bash (outillage de test : BusyBox, Python 3, jq, Perl, dpkg-deb, GnuPG et `script` d’util-linux). Ils simulent PVE, le transport GitHub et les installations APT. Ils utilisent aussi le parseur APT local (`indextargets`) sur des fichiers isolés et des pseudo-terminaux pour les menus hôte, CT et VM. Avant toute exploitation, éprouver `post-install` sur un hôte neuf de recette, puis les opérations invités sur un CT et une VM de test, avant le premier passage planifié.
+**Validation.** Les tests `tests/*.test.sh` s’exécutent avec Bash (outillage de test : BusyBox, Python 3, jq, Perl, dpkg-deb, GnuPG et `script` d’util-linux). Ils simulent PVE, les registres de versions, le transport GitHub, le moteur Docker, les redéploiements Compose et les installations APT. Ils utilisent aussi le parseur APT local (`indextargets`) sur des fichiers isolés et des pseudo-terminaux pour les menus hôte, CT et VM. Avant toute exploitation, éprouver `post-install` sur un hôte neuf de recette, puis les opérations invités sur un CT et une VM de test, avant le premier passage planifié. Pour Docker, utiliser un moteur de recette avec données jetables : essayer un changement de tag, contrôler la persistance de `/data`, puis tester un échec du contrôle de santé et la restauration.
