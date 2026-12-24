@@ -16,7 +16,7 @@
 | Catégorie | Répertoire | Contenu |
 |---|---|---|
 | 🗄️ Bases de données | [`database/`](database/) | Sauvegardes PostgreSQL dockerisées |
-| Maintenance Proxmox | [Proxmox/](Proxmox/) | [maintenance.sh](Proxmox/maintenance.sh) : un menu adapté à la machine. Post-installation PVE 9 et inventaire sur l’hôte ; APT, locales et aperçu cron dans les CT et VM Debian/Ubuntu. CLI et JSON pour les agents. |
+| Maintenance Proxmox | [Proxmox/](Proxmox/) | [maintenance.sh](Proxmox/maintenance.sh) : un menu adapté à la machine. Post-installation PVE 9 et inventaire sur l’hôte ; APT, locales, agents IA, Docker/Compose, Portainer, nettoyage interactif et aperçu cron dans les CT et VM Debian/Ubuntu. CLI et JSON pour les agents. |
 | 📦 (à venir) | — | Sauvegardes de fichiers, healthchecks |
 
 ### 🗄️ Bases de données
